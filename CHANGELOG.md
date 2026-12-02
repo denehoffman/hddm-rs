@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/denehoffman/hddm-rs/compare/v0.2.1...v0.2.2) (2026-12-02)
+
+
+### Features
+
+* **hddm:** Accelerate record I/O and benchmark native bindings ([fbe5f5d](https://github.com/denehoffman/hddm-rs/commit/fbe5f5d90af9393276b91a77214e56e640bff9f3))
+
 ## [0.2.1](https://github.com/denehoffman/hddm-rs/compare/v0.2.0...v0.2.1) (2026-04-30)
 
 
