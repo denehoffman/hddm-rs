@@ -96,9 +96,9 @@ pub fn read_hddm_header_from_bytes(bytes: &[u8]) -> HddmResult<(HddmModel, usize
 
         match xml.read_event_into(&mut buf)? {
             Event::Start(e) => {
-                if e.name().as_ref() == b"HDDM" {
-                    class_name = get_attr(&e, b"class")?;
-                    version = get_attr(&e, b"version")?;
+                if e.name().as_ref() == "HDDM" {
+                    class_name = get_attr(&e, "class")?;
+                    version = get_attr(&e, "version")?;
                 }
 
                 stack.push(parse_element(e)?);
@@ -117,7 +117,7 @@ pub fn read_hddm_header_from_bytes(bytes: &[u8]) -> HddmResult<(HddmModel, usize
             }
 
             Event::End(e) => {
-                let closing_name = bytes_to_string(e.name().as_ref())?;
+                let closing_name = e.name().into_inner();
 
                 let elem = stack.pop().ok_or_else(|| {
                     HddmError::FormatError(format!("unexpected closing tag </{}>", closing_name))
@@ -164,7 +164,7 @@ pub fn read_hddm_header_from_bytes(bytes: &[u8]) -> HddmResult<(HddmModel, usize
 }
 
 fn parse_element(e: BytesStart<'_>) -> HddmResult<ElementDef> {
-    let name = bytes_to_string(e.name().as_ref())?;
+    let name = e.name().as_ref().to_owned();
 
     let mut min_occurs = None;
     let mut max_occurs = None;
@@ -173,21 +173,16 @@ fn parse_element(e: BytesStart<'_>) -> HddmResult<ElementDef> {
     for attr in e.attributes() {
         let attr = attr.map_err(|err| HddmError::FormatError(err.to_string()))?;
 
-        let key = bytes_to_string(attr.key.as_ref())?;
-        let value = bytes_to_string(attr.value.as_ref())?;
-
-        match key.as_str() {
-            "minOccurs" => min_occurs = Some(value),
-            "maxOccurs" => max_occurs = Some(value),
+        let key = attr.key.into_inner();
+        match key {
+            "minOccurs" => min_occurs = Some(attr.value.into_owned()),
+            "maxOccurs" => max_occurs = Some(attr.value.into_owned()),
             "class" | "version" | "xmlns" => {}
-            _ => {
-                if is_hddm_type(&value) {
-                    attributes.push(AttributeDef {
-                        name: key,
-                        ty: value,
-                    })
-                }
-            }
+            _ if is_hddm_type(&attr.value) => attributes.push(AttributeDef {
+                name: key.to_owned(),
+                ty: attr.value.into_owned(),
+            }),
+            _ => {}
         }
     }
 
@@ -200,20 +195,16 @@ fn parse_element(e: BytesStart<'_>) -> HddmResult<ElementDef> {
     })
 }
 
-fn get_attr(e: &BytesStart<'_>, key: &[u8]) -> HddmResult<Option<String>> {
+fn get_attr(e: &BytesStart<'_>, key: &str) -> HddmResult<Option<String>> {
     for attr in e.attributes() {
         let attr = attr.map_err(|err| HddmError::FormatError(err.to_string()))?;
 
         if attr.key.as_ref() == key {
-            return Ok(Some(bytes_to_string(attr.value.as_ref())?));
+            return Ok(Some(attr.value.into_owned()));
         }
     }
 
     Ok(None)
-}
-
-fn bytes_to_string(bytes: &[u8]) -> HddmResult<String> {
-    Ok(String::from_utf8(bytes.to_vec())?)
 }
 
 #[cfg(test)]
@@ -256,10 +247,11 @@ mod tests {
     #[test]
     fn returns_offset_before_binary_payload() {
         let mut bytes = MODEL.as_bytes().to_vec();
-        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x04]);
+        let payload = [0x00, 0x00, 0x00, 0x04, 0xff, 0xfe, 0x00, 0x00];
+        bytes.extend_from_slice(&payload);
 
         let (_model, offset) = read_hddm_header_from_bytes(&bytes).unwrap();
 
-        assert_eq!(&bytes[offset + 1..], &[0x00, 0x00, 0x00, 0x04]);
+        assert_eq!(&bytes[offset + 1..], &payload);
     }
 }

@@ -13,6 +13,6 @@ hddm = { path = "../crates/hddm" }
 gluex-core = "0.2.2"
 
 [build-dependencies]
-anyhow = "1.0.102"
+anyhow.workspace = true
 hddm = { path = "../crates/hddm" }
 hddm-rs = { path = "../crates/hddm-rs" }
