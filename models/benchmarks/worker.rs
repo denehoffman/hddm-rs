@@ -1,0 +1,85 @@
+use std::{env, error::Error};
+
+mod model {
+    include!(env!("HDDM_BENCH_MODEL"));
+}
+
+const SLABS: usize = 4;
+const SIDES: usize = 2;
+const HITS: usize = 4;
+const RUN_NUMBER: i32 = 90001;
+
+fn write_records(path: &str, count: i32) -> Result<(), hddm::HddmError> {
+    let mut output = model::create(path)?;
+    for id in 0..count {
+        let slabs = (0..SLABS)
+            .map(|slab| model::Slab {
+                y: slab as f32 * 0.5,
+                side: (0..SIDES)
+                    .map(|side| model::Side {
+                        end: side as i32,
+                        hit: (0..HITS)
+                            .map(|hit| {
+                                let tick = id % 1024 + ((slab * SIDES + side) * HITS + hit) as i32;
+                                model::Hit {
+                                    d_e: (tick + 1) as f32 * 0.125,
+                                    t: tick as f32 * 0.25,
+                                }
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let record = model::Hddm {
+            physics_event: model::PhysicsEvent {
+                event_no: id,
+                run_no: RUN_NUMBER,
+                forward_tof: Some(model::ForwardTof { slab: slabs }),
+            },
+        };
+        output.write_record(&record)?;
+    }
+    output.finish()
+}
+
+fn read_records(path: &str) -> Result<(), Box<dyn Error>> {
+    let mut input = model::open(path)?;
+    let (mut count, mut checksum) = (0_u64, 0_u64);
+    for record in input.records::<model::Hddm>()? {
+        let record = record?;
+        let event = record.physics_event;
+        let tof = event.forward_tof.ok_or("missing forwardTOF")?;
+        let last_time = tof.slab[SLABS - 1].side[SIDES - 1].hit[HITS - 1].t;
+        checksum += event.event_no as u64 + event.run_no as u64 + (last_time * 4.0) as u64;
+        count += 1;
+    }
+    println!("{count} {checksum}");
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = env::args().collect();
+    match args.as_slice() {
+        [_, mode, path] if mode == "read" => read_records(path)?,
+        [_, mode, path, count] if mode == "write" => {
+            let count = count.parse::<i32>()?;
+            if count < 1 {
+                return Err("RECORDS must be positive".into());
+            }
+            write_records(path, count)?;
+        }
+        _ => return Err("Usage: worker read FILE | write FILE RECORDS".into()),
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status")?;
+        let peak = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|value| value.split_whitespace().next())
+            .ok_or("missing VmHWM in /proc/self/status")?;
+        println!("rss {}", peak.parse::<u64>()?);
+    }
+    Ok(())
+}

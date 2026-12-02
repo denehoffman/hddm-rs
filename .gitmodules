@@ -1,0 +1,6 @@
+[submodule "models/benchmarks/references/jeffersonlab"]
+	path = models/benchmarks/references/jeffersonlab
+	url = https://github.com/JeffersonLab/HDDM.git
+[submodule "models/benchmarks/references/rjones30"]
+	path = models/benchmarks/references/rjones30
+	url = https://github.com/rjones30/HDDM.git

@@ -88,6 +88,39 @@ impl HddmFileReader {
         &self.header
     }
 
+    /// Compare the schema once and iterate over the remaining records.
+    ///
+    /// An incompatible schema is returned when the iterator is created. The iterator
+    /// stops after yielding the first I/O or decode error.
+    pub fn records<T>(&mut self) -> HddmResult<impl Iterator<Item = HddmResult<T>> + '_>
+    where
+        T: HddmRead + HddmReadPlanned + HddmSchema,
+    {
+        let model = T::model();
+        let plan = if &self.header == model {
+            None
+        } else {
+            Some(build_model_plan(&self.header, model)?)
+        };
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+
+            let record = match self.records.next_record_payload() {
+                Ok(Some(payload)) => Self::decode_record::<T>(payload, plan.as_ref()),
+                Ok(None) => {
+                    done = true;
+                    return None;
+                }
+                Err(error) => Err(error),
+            };
+            done = record.is_err();
+            Some(record)
+        }))
+    }
+
     pub fn read_record<T>(&mut self) -> HddmResult<Option<T>>
     where
         T: HddmRead + HddmReadPlanned + HddmSchema,
@@ -95,20 +128,32 @@ impl HddmFileReader {
         let Some(payload) = self.records.next_record_payload()? else {
             return Ok(None);
         };
-        let mut element = ElementReader::from_payload(payload);
-        let value = if &self.header == T::model() {
-            T::read_contents(&mut element)?
+        let model = T::model();
+        let plan = if &self.header == model {
+            None
         } else {
             let key = T::hddm_class();
             if !self.plan_cache.contains_key(key) {
-                let plan = build_model_plan(&self.header, T::model())?;
+                let plan = build_model_plan(&self.header, model)?;
                 self.plan_cache.insert(key, plan);
             }
-            let plan = self.plan_cache.get(key).unwrap();
+            self.plan_cache.get(key)
+        };
+        Self::decode_record(payload, plan).map(Some)
+    }
+
+    fn decode_record<T: HddmRead + HddmReadPlanned>(
+        payload: Vec<u8>,
+        plan: Option<&ModelPlan>,
+    ) -> HddmResult<T> {
+        let mut element = ElementReader::from_payload(payload);
+        let value = if let Some(plan) = plan {
             T::read_contents_planned(&mut element, &plan.root)?
+        } else {
+            T::read_contents(&mut element)?
         };
         element.ensure_empty()?;
-        Ok(Some(value))
+        Ok(value)
     }
 }
 

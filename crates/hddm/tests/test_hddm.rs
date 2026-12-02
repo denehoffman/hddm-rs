@@ -1,4 +1,7 @@
-use hddm::{Compression, HddmFile, HddmRead, HddmResult, HddmSchema, HddmWrite};
+use hddm::{
+    Compression, ElementReader, HddmError, HddmFile, HddmRead, HddmResult, HddmSchema, HddmWrite,
+    HddmWriter,
+};
 
 const MODEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <HDDM class="x">
@@ -119,8 +122,10 @@ fn test_roundtrip() -> HddmResult<()> {
 
     let mut file = HddmFile::open(path)?;
     assert_eq!(file.read_record::<Hddm>()?.as_ref(), Some(&events[0]));
-    assert_eq!(file.read_record::<Hddm>()?.as_ref(), Some(&events[1]));
-    assert!(file.read_record::<Hddm>()?.is_none());
+    let mut remaining = file.records::<Hddm>()?;
+    assert_eq!(remaining.next().transpose()?.as_ref(), Some(&events[1]));
+    assert!(remaining.next().is_none());
+    assert!(remaining.next().is_none());
     Ok(())
 }
 
@@ -288,8 +293,9 @@ fn skips_unknown_child_from_file_schema() -> HddmResult<()> {
 
     let mut input = HddmFile::open(path)?;
 
-    assert_eq!(input.read_record::<Hddm>()?, Some(expected));
-    assert!(input.read_record::<Hddm>()?.is_none());
+    let mut records = input.records::<Hddm>()?;
+    assert_eq!(records.next().transpose()?, Some(expected));
+    assert!(records.next().is_none());
 
     Ok(())
 }
@@ -378,7 +384,8 @@ fn defaults_missing_optional_child() -> HddmResult<()> {
     out.write_record(&written)?;
     out.finish()?;
     let mut input = HddmFile::open(path)?;
-    assert_eq!(input.read_record::<Hddm>()?, Some(expected));
+    let mut records = input.records::<Hddm>()?;
+    assert_eq!(records.next().transpose()?, Some(expected));
     Ok(())
 }
 
@@ -443,9 +450,64 @@ fn errors_on_attribute_mismatch() -> HddmResult<()> {
     out.finish()?;
 
     let mut input = HddmFile::open(path)?;
-    let err = input.read_record::<Hddm>().unwrap_err();
+    let err = input.records::<Hddm>().err().expect("incompatible schema");
 
     assert!(format!("{err}").contains("attribute mismatch"));
 
+    Ok(())
+}
+
+#[test]
+fn nested_read_cannot_consume_a_sibling() -> HddmResult<()> {
+    struct WideValue;
+
+    impl HddmRead for WideValue {
+        fn read_contents(reader: &mut ElementReader) -> HddmResult<Self> {
+            reader.read_i64()?;
+            Ok(Self)
+        }
+    }
+
+    let bytes = [4_i32, 12, 34]
+        .into_iter()
+        .flat_map(i32::to_be_bytes)
+        .collect();
+    let mut reader = ElementReader::from_payload(bytes);
+    assert!(matches!(
+        reader.read_required_link::<WideValue>(),
+        Err(HddmError::IoError(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+    assert_eq!(reader.read_i32()?, 34);
+    reader.ensure_empty()
+}
+
+#[test]
+fn failed_write_does_not_emit_a_record_or_poison_reused_buffers() -> HddmResult<()> {
+    struct Incomplete;
+
+    impl HddmWrite for Incomplete {
+        fn write_contents<W: std::io::Write>(&self, writer: &mut HddmWriter<W>) -> HddmResult<()> {
+            writer.write_i32(123)?;
+            writer.write_element(|element| {
+                element.write_i32(456)?;
+                Err(HddmError::FormatError("incomplete record".to_string()))
+            })
+        }
+    }
+
+    let path = tempfile::NamedTempFile::new()?;
+    let mut output = HddmFile::create(path.path(), MODEL)?;
+    let events = generate_events();
+    output.write_record(&events[0])?;
+    assert!(matches!(
+        output.write_record(&Incomplete),
+        Err(HddmError::FormatError(_))
+    ));
+    output.write_record(&events[1])?;
+    output.finish()?;
+
+    let mut input = HddmFile::open(path.path())?;
+    let decoded: HddmResult<Vec<_>> = input.records::<Hddm>()?.collect();
+    assert_eq!(decoded?, events);
     Ok(())
 }

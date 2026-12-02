@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 
 pub(crate) struct XdrWriter<W: Write> {
     pub(crate) inner: W,
@@ -105,12 +105,6 @@ impl<R: Read> XdrReader<R> {
     }
     pub fn inner_mut(&mut self) -> &mut R {
         &mut self.inner
-    }
-}
-
-impl XdrReader<Cursor<Vec<u8>>> {
-    pub fn get_ref(&self) -> &Cursor<Vec<u8>> {
-        &self.inner
     }
 }
 

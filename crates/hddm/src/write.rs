@@ -9,12 +9,14 @@ use crate::{
 };
 pub struct HddmWriter<W: Write> {
     xdr: XdrWriter<W>,
+    scratch: Vec<Vec<u8>>,
 }
 
 impl<W: Write> HddmWriter<W> {
     pub fn new(inner: W) -> Self {
         Self {
             xdr: XdrWriter::new(inner),
+            scratch: Vec::new(),
         }
     }
 
@@ -58,15 +60,23 @@ impl<W: Write> HddmWriter<W> {
     where
         F: FnOnce(&mut HddmWriter<Vec<u8>>) -> HddmResult<()>,
     {
-        let mut payload_writer = HddmWriter::new(Vec::new());
-        f(&mut payload_writer)?;
-
-        let payload = payload_writer.into_inner();
-
-        self.write_i32(payload.len() as i32)?;
-        self.xdr.write_all(&payload)?;
-
-        Ok(())
+        // Pass the remaining buffers down so each active element gets its own allocation.
+        let mut payload_writer = HddmWriter {
+            xdr: XdrWriter::new(self.scratch.pop().unwrap_or_default()),
+            scratch: std::mem::take(&mut self.scratch),
+        };
+        let result = f(&mut payload_writer);
+        let HddmWriter { xdr, scratch } = payload_writer;
+        self.scratch = scratch;
+        let mut payload = xdr.into_inner();
+        let result = result.and_then(|()| {
+            self.write_i32(payload.len() as i32)?;
+            self.xdr.write_all(&payload)?;
+            Ok(())
+        });
+        payload.clear();
+        self.scratch.push(payload);
+        result
     }
 
     pub fn write_list<T: HddmWrite>(&mut self, items: &[T]) -> HddmResult<()> {
@@ -166,6 +176,7 @@ pub struct HddmRecordWriter<W: Write> {
     raw: W,
     compression: Compression,
     buffer: Vec<u8>,
+    record_writer: HddmWriter<Vec<u8>>,
 }
 impl<W: Write> HddmRecordWriter<W> {
     pub fn new(raw: W) -> Self {
@@ -173,6 +184,7 @@ impl<W: Write> HddmRecordWriter<W> {
             raw,
             compression: Compression::None,
             buffer: Vec::new(),
+            record_writer: HddmWriter::new(Vec::new()),
         }
     }
     pub fn switch_compression(&mut self, compression: Compression) -> HddmResult<()> {
@@ -182,17 +194,15 @@ impl<W: Write> HddmRecordWriter<W> {
         Ok(())
     }
     pub fn write_record<T: HddmWrite>(&mut self, record: &T) -> HddmResult<()> {
-        let mut bytes = Vec::new();
-        {
-            let mut writer = HddmWriter::new(&mut bytes);
-            record.write_hddm(&mut writer)?;
-        }
+        self.record_writer.xdr.inner.clear();
+        record.write_hddm(&mut self.record_writer)?;
+        let bytes = &self.record_writer.xdr.inner;
         match self.compression {
             Compression::None => {
-                self.raw.write_all(&bytes)?;
+                self.raw.write_all(bytes)?;
             }
             Compression::Zlib | Compression::Bzip2 => {
-                self.buffer.extend_from_slice(&bytes);
+                self.buffer.extend_from_slice(bytes);
                 self.flush_block()?;
             }
         }

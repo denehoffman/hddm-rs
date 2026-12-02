@@ -1,0 +1,23 @@
+# HDDM I/O benchmark
+
+From the root of `hddm-rs`, run `just` to list the available recipes. `just benchmark` builds the pinned revisions of both reference repositories. Initialize the submodules once after cloning, or whenever their pins change. [Jefferson Lab](https://github.com/JeffersonLab/HDDM) · [Richard Jones](https://github.com/rjones30/HDDM)
+
+```sh
+git submodule update --init -- models/benchmarks/references
+just benchmark
+```
+
+On a case-insensitive filesystem, Git can show `HDDMConfig.cmake.in` as modified because upstream tracks two CMake templates that differ only in capitalization. The benchmark builds the generator targets successfully with that checkout.
+
+Pass `--reference LABEL=SOURCE` to use a different checkout, or repeat the option to compare several revisions. The benchmark prints each checkout's commit SHA when Git metadata is available.
+
+```sh
+just benchmark --records 200000 --repeats 5
+just benchmark --reference local=/path/to/HDDM
+```
+
+The runner requires macOS or Linux, Just, Python 3.9 or newer, Rust and Cargo, CMake, C and C++20 compilers, Xerces-C, HDF5, zlib, and bzip2. Linux also needs `pkg-config` and the libtirpc development files for the C XDR API. Build artifacts and fixtures go in the system temporary directory. Set `TMPDIR` to choose the filesystem for the fixtures and writes.
+
+All workers generate bindings from [`simple1.hddm`](../simple1.hddm) and use release builds. The test writes one physics event per record with four time-of-flight slabs, two sides per slab, and four hits per side. Before measuring, it checks that all writers emit byte-identical record payloads for 1,025 records, covering one full cycle of the hit values. Each reader decodes the same file and checks the record count and a checksum of the event number, run number, and last hit time. Rust reads through `HddmFileReader::records`. The timed write includes record construction, serialization, and closing the output file. The timed read includes opening the file, decoding records, computing the checksum, and releasing the records.
+
+Each trial launches a fresh process. The runner gives each worker one warm-up per operation and rotates the worker order between trials. It reports median elapsed time, records per second, and the median of per-process peak resident memory (RSS) in MiB. Peak RSS comes from `wait4` on macOS and `VmHWM` in `/proc/self/status` on Linux. Reads use the warmed filesystem cache. Writes use normal buffered I/O without `fsync`. Both operations use uncompressed HDDM because the reference C API only supports uncompressed streams.

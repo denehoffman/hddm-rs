@@ -1,4 +1,8 @@
-use std::io::{BufRead, Cursor, Read};
+use std::{
+    io::{self, BufRead, Cursor, Read},
+    ops::Range,
+    sync::Arc,
+};
 
 use bzip2::read::BzDecoder;
 use flate2::read::ZlibDecoder;
@@ -91,66 +95,19 @@ impl<R: Read> HddmReader<R> {
         let mut payload = vec![0u8; size];
         self.read_exact(&mut payload)?;
 
-        let mut element = ElementReader {
-            reader: HddmReader::new(Cursor::new(payload)),
-            size,
-        };
-
-        let value = f(&mut element)?;
-
-        if !element.is_empty() {
-            return Err(HddmError::FormatError(
-                "HDDM element size mismatch: unread bytes remain".to_string(),
-            ));
-        }
-
-        Ok(value)
+        ElementReader::from_payload(payload).decode_element(f)
     }
 
     pub fn read_link<T: HddmRead>(&mut self) -> HddmResult<Option<T>> {
-        self.read_element(|e| {
-            if e.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(T::read_contents(e)?))
-            }
-        })
+        self.read_element(|element| element.read_optional(T::read_contents))
     }
 
     pub fn read_required_link<T: HddmRead>(&mut self) -> HddmResult<T> {
-        self.read_element(|e| {
-            if e.is_empty() {
-                Err(HddmError::FormatError(
-                    "required HDDM link is empty".to_string(),
-                ))
-            } else {
-                T::read_contents(e)
-            }
-        })
+        self.read_element(|element| element.read_required(T::read_contents))
     }
 
     pub fn read_list<T: HddmRead>(&mut self) -> HddmResult<Vec<T>> {
-        self.read_element(|e| {
-            if e.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            let count = e.read_i32()?;
-
-            if count < 0 {
-                return Err(HddmError::FormatError(format!(
-                    "negative HDDM list count: {count}"
-                )));
-            }
-
-            let mut items = Vec::with_capacity(count as usize);
-
-            for _ in 0..count {
-                items.push(T::read_contents(e)?);
-            }
-
-            Ok(items)
-        })
+        self.read_element(|element| element.read_items(T::read_contents))
     }
 
     pub fn read_record<T: HddmRead>(&mut self) -> HddmResult<Option<T>> {
@@ -165,22 +122,128 @@ impl<R: Read> HddmReader<R> {
     }
 }
 
+struct Payload {
+    bytes: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+}
+
+impl AsRef<[u8]> for Payload {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[self.start..self.end]
+    }
+}
+
 pub struct ElementReader {
-    reader: HddmReader<Cursor<Vec<u8>>>,
+    reader: HddmReader<Cursor<Payload>>,
     size: usize,
 }
 
 impl ElementReader {
     fn position(&self) -> usize {
-        self.reader.xdr.get_ref().position() as usize
+        self.reader.xdr.inner.position() as usize
     }
 
     fn is_empty(&self) -> bool {
         self.position() == self.size
     }
 
+    fn take_range(&mut self, size: usize) -> HddmResult<Range<usize>> {
+        let start = self.position();
+        let cursor = &mut self.reader.xdr.inner;
+        if size > self.size - start {
+            cursor.set_position(self.size as u64);
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        let end = start + size;
+        cursor.set_position(end as u64);
+        Ok(start..end)
+    }
+
     pub fn skip_element(&mut self) -> HddmResult<()> {
-        self.reader.skip_element()
+        let size = self.read_i32()?;
+        if size < 0 {
+            return Err(HddmError::FormatError(format!(
+                "negative HDDM element size while skipping: {size}"
+            )));
+        }
+        self.take_range(size as usize)?;
+        Ok(())
+    }
+
+    fn read_element<T>(&mut self, read: impl FnOnce(&mut Self) -> HddmResult<T>) -> HddmResult<T> {
+        let size = self.read_i32()?;
+        if size < 0 {
+            return Err(HddmError::FormatError(format!(
+                "negative HDDM element size: {size}"
+            )));
+        }
+        let range = self.take_range(size as usize)?;
+        let parent = self.reader.xdr.inner.get_ref();
+        let mut element = Self {
+            reader: HddmReader::new(Cursor::new(Payload {
+                bytes: Arc::clone(&parent.bytes),
+                start: parent.start + range.start,
+                end: parent.start + range.end,
+            })),
+            size: range.len(),
+        };
+        element.decode_element(read)
+    }
+
+    fn decode_element<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> HddmResult<T>,
+    ) -> HddmResult<T> {
+        let value = read(self)?;
+        if !self.is_empty() {
+            return Err(HddmError::FormatError(
+                "HDDM element size mismatch: unread bytes remain".to_string(),
+            ));
+        }
+        Ok(value)
+    }
+
+    fn read_optional<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> HddmResult<T>,
+    ) -> HddmResult<Option<T>> {
+        if self.is_empty() {
+            Ok(None)
+        } else {
+            read(self).map(Some)
+        }
+    }
+
+    fn read_required<T>(&mut self, read: impl FnOnce(&mut Self) -> HddmResult<T>) -> HddmResult<T> {
+        if self.is_empty() {
+            Err(HddmError::FormatError(
+                "required HDDM link is empty".to_string(),
+            ))
+        } else {
+            read(self)
+        }
+    }
+
+    fn read_items<T>(
+        &mut self,
+        mut read: impl FnMut(&mut Self) -> HddmResult<T>,
+    ) -> HddmResult<Vec<T>> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let count = self.read_i32()?;
+        if count < 0 {
+            return Err(HddmError::FormatError(format!(
+                "negative HDDM list count: {count}"
+            )));
+        }
+
+        let mut items = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            items.push(read(self)?);
+        }
+        Ok(items)
     }
 
     pub fn read_i32(&mut self) -> HddmResult<i32> {
@@ -216,21 +279,25 @@ impl ElementReader {
     }
 
     pub fn read_link<T: HddmRead>(&mut self) -> HddmResult<Option<T>> {
-        self.reader.read_link()
+        self.read_element(|element| element.read_optional(T::read_contents))
     }
 
     pub fn read_required_link<T: HddmRead>(&mut self) -> HddmResult<T> {
-        self.reader.read_required_link()
+        self.read_element(|element| element.read_required(T::read_contents))
     }
 
     pub fn read_list<T: HddmRead>(&mut self) -> HddmResult<Vec<T>> {
-        self.reader.read_list()
+        self.read_element(|element| element.read_items(T::read_contents))
     }
 
     pub fn from_payload(payload: Vec<u8>) -> Self {
         let size = payload.len();
         Self {
-            reader: HddmReader::new(Cursor::new(payload)),
+            reader: HddmReader::new(Cursor::new(Payload {
+                bytes: Arc::new(payload),
+                start: 0,
+                end: size,
+            })),
             size,
         }
     }
@@ -249,12 +316,8 @@ impl ElementReader {
         &mut self,
         plan: &ElementPlan,
     ) -> HddmResult<Option<T>> {
-        self.reader.read_element(|e| {
-            if e.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(T::read_contents_planned(e, plan)?))
-            }
+        self.read_element(|element| {
+            element.read_optional(|contents| T::read_contents_planned(contents, plan))
         })
     }
 
@@ -262,14 +325,8 @@ impl ElementReader {
         &mut self,
         plan: &ElementPlan,
     ) -> HddmResult<T> {
-        self.reader.read_element(|e| {
-            if e.is_empty() {
-                Err(HddmError::FormatError(
-                    "required HDDM link is empty".to_string(),
-                ))
-            } else {
-                T::read_contents_planned(e, plan)
-            }
+        self.read_element(|element| {
+            element.read_required(|contents| T::read_contents_planned(contents, plan))
         })
     }
 
@@ -277,21 +334,8 @@ impl ElementReader {
         &mut self,
         plan: &ElementPlan,
     ) -> HddmResult<Vec<T>> {
-        self.reader.read_element(|e| {
-            if e.is_empty() {
-                return Ok(Vec::new());
-            }
-            let count = e.read_i32()?;
-            if count < 0 {
-                return Err(HddmError::FormatError(format!(
-                    "negative HDDM list count: {count}"
-                )));
-            }
-            let mut items = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                items.push(T::read_contents_planned(e, plan)?);
-            }
-            Ok(items)
+        self.read_element(|element| {
+            element.read_items(|contents| T::read_contents_planned(contents, plan))
         })
     }
 }
