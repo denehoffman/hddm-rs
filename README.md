@@ -34,9 +34,9 @@ On a 200,000-record GlueX detector workload, Rust delivered **9% higher read thr
 | Implementation | Read (records/s) | Write (records/s) | Read peak RSS (MiB) | Write peak RSS (MiB) |
 | :--- | ---: | ---: | ---: | ---: |
 | **Rust** | **885,082** | **801,006** | 2.05 | 1.95 |
-| Jefferson Lab C | 810,783 | 533,787 | 1.75 | 1.70 |
+| Jefferson Lab C | 810,783 | 533,787 | **1.75** | **1.70** |
 | Jefferson Lab C++ | 158,396 | 114,612 | 1.94 | 1.91 |
-| Richard Jones C | 815,644 | 531,810 | 1.75 | 1.69 |
+| Richard Jones C | 815,644 | 531,810 | **1.75** | **1.69** |
 | Richard Jones C++ | 158,837 | 111,622 | 1.94 | 1.92 |
 
 Measured on an Apple M4 MacBook Air running macOS 27.0.1 with Rust 1.93.0 and Apple Clang 21.0.0.
@@ -44,7 +44,8 @@ Figures are medians of five trials per operation after one warm-up. All implemen
 bindings for the same [time-of-flight model](models/simple1.hddm) with 32 hits per record. Reads use a
 shared 81.6 MiB uncompressed file and a warm file cache. Writes include event construction and file
 close. The benchmark checks that all writers emit byte-identical record payloads. Both reference
-repositories were pinned to `4cae0501`.
+repositories were pinned to `4cae0501`. The C implementation generally outperforms both C++ and Rust 
+in memory usage, and Rust tends to be the worst here, but only by a small margin.
 
 ```sh
 git submodule update --init -- models/benchmarks/references
