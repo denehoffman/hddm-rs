@@ -31,7 +31,7 @@ just check-c-interop
 
 The CI check uses the same build dependencies as the benchmark. It reads each file through EOF and compares record counts and re-encoded binary payloads to detect missing branches and changed values.
 
-- `simple1` covers header-only, sparse, and nested files from C and Rust, plus uncompressed C++ output read by both implementations.
+- `simple1` covers header-only, sparse, and nested files from C and Rust, plus uncompressed file exchange in both directions between C++ and Rust. The C reader also checks the C++ output.
 - `sample_mc`, `sample_s`, `exam1x`, and `test1` cover the other bundled models. Their C-written records exercise GlueX event and geometry data, repeated tags, strings, fixed header attributes, and all eight wire types. `sample_mc` and `sample_s` also check Rust output using the C-generated header so the payload can be checked independently of textual header ordering.
 - The schema-evolution pair checks Rust's decoding against C when a populated optional branch is added or omitted, then checks that C reads the projected Rust output.
 

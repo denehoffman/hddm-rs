@@ -44,7 +44,7 @@ fn write_records(path: &str, count: i32) -> Result<(), hddm::HddmError> {
 }
 
 fn write_sparse_records(path: &str) -> Result<(), hddm::HddmError> {
-    let mut output = model::create(path)?;
+    let mut output = model::create(path)?.with_compression(hddm::Compression::None)?;
     let forward_tof = [
         None,
         Some(model::ForwardTof { slab: vec![] }),
@@ -56,6 +56,7 @@ fn write_sparse_records(path: &str) -> Result<(), hddm::HddmError> {
         }),
     ];
     for (id, forward_tof) in forward_tof.into_iter().enumerate() {
+        output.set_compression(hddm::Compression::None)?;
         output.write_record(&model::Hddm {
             physics_event: model::PhysicsEvent {
                 event_no: id as i32,

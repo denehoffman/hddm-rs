@@ -50,14 +50,17 @@ def check_exchange(directory, c, rust, fixture, records, write_mode):
 
     if payload(originals["C"]) != payload(originals["Rust"]):
         raise RuntimeError(f"{fixture}: C and Rust writers produced different record payloads")
+    return originals["Rust"]
 
 
-def check_cpp_exchange(directory, c, cpp, rust):
+def check_cpp_exchange(directory, c, cpp, rust, rust_output):
     source = directory / "simple1-cpp.hddm"
     run_build([cpp, "write", source, str(CHECK_RECORDS)])
     for label, worker in (("C", c), ("Rust", rust)):
         copy = directory / f"simple1-cpp-to-{label}.hddm"
         check_copy([worker, "copy"], source, copy, f"simple1: C++ wrote, {label} decoded", CHECK_RECORDS)
+    check_copy([cpp, "copy"], rust_output, directory / "simple1-rust-to-cpp.hddm",
+               "simple1: Rust wrote, C++ decoded", CHECK_RECORDS)
 
 
 def check_model(source, build, tools, directory, model, model_class, *, use_c_header=False):
@@ -106,7 +109,7 @@ def check_schema_evolution(source, build, tools, directory):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Check HDDM file exchange with generated C bindings")
+    parser = argparse.ArgumentParser(description="Check HDDM file exchange with generated C and C++ bindings")
     parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCES["JeffersonLab"],
                         help="Upstream HDDM checkout, defaulting to the pinned Jefferson Lab submodule")
     parser.add_argument("--fixture", choices=[*MODELS, "bounded-lists"],
@@ -137,8 +140,8 @@ def main():
         rust = build_rust_worker(tools, directory, MODEL, BENCH / "worker.rs")
         check_exchange(directory, c, rust, "simple1-empty", 0, "write-empty")
         check_exchange(directory, c, rust, "simple1-sparse", 3, "write-sparse")
-        check_exchange(directory, c, rust, "simple1-nested", CHECK_RECORDS, "write")
-        check_cpp_exchange(directory, c, cpp, rust)
+        rust_output = check_exchange(directory, c, rust, "simple1-nested", CHECK_RECORDS, "write")
+        check_cpp_exchange(directory, c, cpp, rust, rust_output)
         for name, model_class in MODELS.items():
             check_model(source, build, tools, directory, MODEL.parent / f"{name}.hddm", model_class,
                         use_c_header=name in C_HEADER_MODELS)

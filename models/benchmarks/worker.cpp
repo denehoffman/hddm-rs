@@ -58,11 +58,36 @@ static int read_records(const char *path)
     return file.bad() ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
+static int copy_records(const char *source, const char *destination)
+{
+    std::ifstream input_file(source, std::ios::binary);
+    if (!input_file)
+        return EXIT_FAILURE;
+    std::ofstream output_file(destination, std::ios::binary);
+    output_file.exceptions(std::ios::failbit | std::ios::badbit);
+    std::size_t count = 0;
+    {
+        hddm_a::istream input(input_file);
+        hddm_a::ostream output(output_file);
+        hddm_a::HDDM record;
+        while (input >> record) {
+            output << record;
+            record.clear();
+            ++count;
+        }
+    }
+    output_file.close();
+    std::cout << count << '\n';
+    return input_file.bad() ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
 int main(int argc, char **argv)
 {
     try {
         if (argc == 3 && std::strcmp(argv[1], "read") == 0)
             return report_peak_rss(read_records(argv[2]));
+        if (argc == 4 && std::strcmp(argv[1], "copy") == 0)
+            return copy_records(argv[2], argv[3]);
         if (argc == 4 && std::strcmp(argv[1], "write") == 0) {
             int count = parse_record_count(argv[3]);
             if (count > 0)
@@ -72,6 +97,6 @@ int main(int argc, char **argv)
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;
     }
-    std::cerr << "Usage: " << argv[0] << " read FILE | write FILE RECORDS\n";
+    std::cerr << "Usage: " << argv[0] << " read FILE | write FILE RECORDS | copy INPUT OUTPUT\n";
     return EXIT_FAILURE;
 }

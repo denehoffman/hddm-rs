@@ -180,9 +180,7 @@ impl HddmFileWriter {
             raw.write_all(hddm_stream_header(&header).as_bytes())?;
         }
         let mut records = HddmRecordWriter::new(raw);
-        if compression != Compression::None {
-            records.switch_compression(compression)?;
-        }
+        records.switch_compression(compression)?;
         Ok(Self { records })
     }
 
@@ -190,11 +188,13 @@ impl HddmFileWriter {
         self.records.write_record(record)
     }
 
+    /// Changes compression for subsequent records. Re-selecting the current mode has no effect.
     pub fn with_compression(mut self, compression: Compression) -> HddmResult<Self> {
-        self.records.switch_compression(compression)?;
+        self.set_compression(compression)?;
         Ok(self)
     }
 
+    /// Changes compression for subsequent records. Re-selecting the current mode has no effect.
     pub fn set_compression(&mut self, compression: Compression) -> HddmResult<()> {
         self.records.switch_compression(compression)
     }

@@ -44,17 +44,11 @@ pub fn generate_rust(model: &HddmModel, model_text: &str) -> anyhow::Result<Stri
         }
         #[allow(dead_code)]
         pub fn create<P: AsRef<std::path::Path>>(path: P) -> ::hddm::HddmResult<::hddm::HddmFileWriter> {
-            ::hddm::HddmFileWriter::new(
-                path,
-                ::hddm::WriteMode::Create {
-                    model: MODEL.to_string(),
-                },
-                ::hddm::Compression::None,
-            )
+            ::hddm::HddmFile::create(path, MODEL)
         }
         #[allow(dead_code)]
         pub fn append<P: AsRef<std::path::Path>>(path: P) -> ::hddm::HddmResult<::hddm::HddmFileWriter> {
-            ::hddm::HddmFileWriter::new(path, ::hddm::WriteMode::Append, ::hddm::Compression::None)
+            ::hddm::HddmFile::append(path)
         }
 
         impl ::hddm::HddmSchema for #root_ident {

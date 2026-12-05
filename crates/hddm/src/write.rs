@@ -188,6 +188,9 @@ impl<W: Write> HddmRecordWriter<W> {
         }
     }
     pub fn switch_compression(&mut self, compression: Compression) -> HddmResult<()> {
+        if compression == self.compression {
+            return Ok(());
+        }
         self.flush_block()?;
         self.write_status_token(compression)?;
         self.compression = compression;

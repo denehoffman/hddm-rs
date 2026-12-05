@@ -1,3 +1,7 @@
+use std::{fs, io::Write};
+
+use bzip2::{Compression as BzCompression, write::BzEncoder};
+use flate2::{Compression as FlateCompression, write::ZlibEncoder};
 use hddm::{
     Compression, ElementReader, HddmError, HddmFile, HddmRead, HddmResult, HddmSchema, HddmWrite,
     HddmWriter,
@@ -113,7 +117,7 @@ pub fn generate_events() -> Vec<Hddm> {
 fn test_roundtrip() -> HddmResult<()> {
     let path = tempfile::NamedTempFile::new()?;
     let path = path.path();
-    let mut file = HddmFile::create(path, MODEL)?.with_compression(Compression::None)?;
+    let mut file = HddmFile::create(path, MODEL)?;
 
     let events = generate_events();
     file.write_record(&events[0])?;
@@ -126,6 +130,28 @@ fn test_roundtrip() -> HddmResult<()> {
     assert_eq!(remaining.next().transpose()?.as_ref(), Some(&events[1]));
     assert!(remaining.next().is_none());
     assert!(remaining.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn selecting_no_compression_leaves_the_stream_unchanged() -> HddmResult<()> {
+    let plain = tempfile::NamedTempFile::new()?;
+    let configured = tempfile::NamedTempFile::new()?;
+    let mut plain_output = HddmFile::create(plain.path(), MODEL)?;
+    let mut configured_output =
+        HddmFile::create(configured.path(), MODEL)?.with_compression(Compression::None)?;
+    for event in generate_events() {
+        plain_output.write_record(&event)?;
+        configured_output.set_compression(Compression::None)?;
+        configured_output.write_record(&event)?;
+    }
+    plain_output.finish()?;
+    configured_output.finish()?;
+
+    let plain_bytes = fs::read(plain.path())?;
+    let configured_bytes = fs::read(configured.path())?;
+    assert_eq!(configured_bytes.len(), plain_bytes.len());
+    assert_eq!(configured_bytes, plain_bytes);
     Ok(())
 }
 
@@ -191,6 +217,49 @@ fn test_compression_switching() -> HddmResult<()> {
     assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(&events[1]));
     assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(&events[0]));
     assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(&events[1]));
+    assert_eq!(input.read_record::<Hddm>()?, None);
+    Ok(())
+}
+
+#[test]
+fn reads_legacy_streams_with_compression_switches() -> HddmResult<()> {
+    let events = generate_events();
+    let mut record_writer = HddmWriter::new(Vec::new());
+    for event in &events {
+        event.write_hddm(&mut record_writer)?;
+    }
+    let records = record_writer.into_inner();
+
+    let mut zlib = ZlibEncoder::new(Vec::new(), FlateCompression::default());
+    zlib.write_all(&records)?;
+    let mut bzip2 = BzEncoder::new(Vec::new(), BzCompression::default());
+    bzip2.write_all(&records)?;
+
+    // Encode the status tokens and length-prefixed compression blocks used by older writers.
+    let mut stream = MODEL.as_bytes().to_vec();
+    stream.extend_from_slice(&records);
+    for (status, block) in [
+        (0x10, zlib.finish()?),
+        (0x20, bzip2.finish()?),
+        (0, records),
+    ] {
+        for word in [1_i32, 8, 0, status] {
+            stream.extend_from_slice(&word.to_be_bytes());
+        }
+        if status != 0 {
+            stream.extend_from_slice(&(block.len() as u32).to_be_bytes());
+        }
+        stream.extend_from_slice(&block);
+    }
+
+    let path = tempfile::NamedTempFile::new()?;
+    fs::write(path.path(), stream)?;
+    let mut input = HddmFile::open(path.path())?;
+    for _ in 0..4 {
+        for event in &events {
+            assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(event));
+        }
+    }
     assert_eq!(input.read_record::<Hddm>()?, None);
     Ok(())
 }

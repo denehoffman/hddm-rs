@@ -18,8 +18,8 @@ While not a direct port of the original HDDM C++ code, it is important to recogn
 
 ## Features
 
-- Read/write HDDM files in Rust
-- Support for zlib and bzip2 compression
+- Read and write plain HDDM streams
+- Opt-in zlib and bzip2 compression
 - Code generation from HDDM headers
 - Derive macros for manual models
 
@@ -59,6 +59,8 @@ See the [benchmark instructions](models/benchmarks/README.md) for build requirem
 ## Quick Start
 
 ### Writing a file
+
+`create` defaults to plain output, which is the format the original C reader accepts. Selecting `Compression::None` on a writer that is already uncompressed leaves the stream unchanged. Zlib and bzip2 are opt-in.
 
 ```rust
 let mut file = hddm::HddmFile::create(
@@ -140,7 +142,7 @@ mod hddm_s {
 fn main() -> anyhow::Result<()> {
     let event = demo_event();
 
-    let mut out = hddm_s::create(path)?.with_compression(hddm::Compression::Bzip2)?;
+    let mut out = hddm_s::create(path)?;
 
     out.write_record(&event)?;
     out.finish()?;
