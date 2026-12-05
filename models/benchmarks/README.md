@@ -21,3 +21,12 @@ The runner requires macOS or Linux, Just, Python 3.9 or newer, Rust and Cargo, C
 All workers generate bindings from [`simple1.hddm`](../simple1.hddm) and use release builds. The test writes one physics event per record with four time-of-flight slabs, two sides per slab, and four hits per side. Before measuring, it checks that all writers emit byte-identical record payloads for 1,025 records, covering one full cycle of the hit values. Each reader decodes the same file and checks the record count and a checksum of the event number, run number, and last hit time. Rust reads through `HddmFileReader::records`. The timed write includes record construction, serialization, and closing the output file. The timed read includes opening the file, decoding records, computing the checksum, and releasing the records.
 
 Each trial launches a fresh process. The runner gives each worker one warm-up per operation and rotates the worker order between trials. It reports median elapsed time, records per second, and the median of per-process peak resident memory (RSS) in MiB. Peak RSS comes from `wait4` on macOS and `VmHWM` in `/proc/self/status` on Linux. Reads use the warmed filesystem cache. Writes use normal buffered I/O without `fsync`. Both operations use uncompressed HDDM because the reference C API only supports uncompressed streams.
+
+## C interoperability check
+
+```sh
+git submodule update --init -- models/benchmarks/references/jeffersonlab
+just check-c-interop
+```
+
+The CI check uses the same build dependencies and generates C and Rust bindings for `simple1.hddm`. Each writer produces a header-only file, a sparse file with an absent link and empty lists, and a 1,025-record nested file. The other implementation reads through EOF and re-encodes the decoded records. The check compares record counts and the entire binary payload to detect missing branches and changed values. It also compares the two writers' original payloads. Pass `--reference /path/to/HDDM` to check another upstream checkout.

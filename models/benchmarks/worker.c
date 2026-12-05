@@ -44,6 +44,35 @@ static int write_records(char *path, int count)
     return status == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+static int write_sparse_records(char *path)
+{
+    a_iostream_t *output = init_a_HDDM(path);
+    if (!output)
+        return EXIT_FAILURE;
+
+    for (int id = 0; id < 3; ++id) {
+        a_HDDM_t *record = make_a_HDDM();
+        a_PhysicsEvent_t *event = record->physicsEvent = make_a_PhysicsEvent();
+        event->eventNo = id;
+        event->runNo = RUN_NUMBER;
+        if (id > 0)
+            event->forwardTOF = make_a_ForwardTOF();
+        if (id == 2) {
+            a_Slabs_t *slabs = event->forwardTOF->slabs = make_a_Slabs(1);
+            slabs->mult = 1;
+            slabs->in[0].y = 1.25f;
+        }
+        if (flush_a_HDDM(record, output) < 0) {
+            close_a_HDDM(output);
+            return EXIT_FAILURE;
+        }
+    }
+
+    int status = fflush(output->fd);
+    close_a_HDDM(output);
+    return status == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
 static int read_records(char *path)
 {
     a_iostream_t *input = open_a_HDDM(path);
@@ -76,15 +105,55 @@ static int read_records(char *path)
     return status == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+static int copy_records(char *source, char *destination)
+{
+    a_iostream_t *input = open_a_HDDM(source);
+    if (!input)
+        return EXIT_FAILURE;
+    a_iostream_t *output = init_a_HDDM(destination);
+    if (!output) {
+        close_a_HDDM(input);
+        return EXIT_FAILURE;
+    }
+
+    size_t count = 0;
+    int status = EXIT_SUCCESS;
+    a_HDDM_t *record;
+    while ((record = read_a_HDDM(input)) != NULL) {
+        // The generated C writer releases the decoded record.
+        if (flush_a_HDDM(record, output) < 0) {
+            status = EXIT_FAILURE;
+            break;
+        }
+        ++count;
+    }
+    if (!feof(input->fd) || ferror(input->fd) || fflush(output->fd) == EOF)
+        status = EXIT_FAILURE;
+
+    close_a_HDDM(output);
+    close_a_HDDM(input);
+    if (status == EXIT_SUCCESS)
+        printf("%zu\n", count);
+    return status;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "read") == 0)
         return report_peak_rss(read_records(argv[2]));
+    if (argc == 3 && strcmp(argv[1], "write-empty") == 0)
+        return write_records(argv[2], 0);
+    if (argc == 3 && strcmp(argv[1], "write-sparse") == 0)
+        return write_sparse_records(argv[2]);
+    if (argc == 4 && strcmp(argv[1], "copy") == 0)
+        return copy_records(argv[2], argv[3]);
     if (argc == 4 && strcmp(argv[1], "write") == 0) {
         int count = parse_record_count(argv[3]);
         if (count > 0)
             return report_peak_rss(write_records(argv[2], count));
     }
-    fprintf(stderr, "Usage: %s read FILE | write FILE RECORDS\n", argv[0]);
+    fprintf(stderr, "Usage: %s read FILE | write FILE RECORDS | write-empty FILE | "
+                    "write-sparse FILE | copy INPUT OUTPUT\n",
+            argv[0]);
     return EXIT_FAILURE;
 }

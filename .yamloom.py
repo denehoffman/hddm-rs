@@ -8,6 +8,7 @@ from yamloom import (
     Workflow,
     WorkflowDispatchEvent,
     script,
+    sync,
 )
 from yamloom.actions.github.release import ReleasePlease
 from yamloom.actions.github.scm import Checkout
@@ -35,7 +36,21 @@ ci_workflow = Workflow(
                 script('cargo doc --workspace --all-features --no-deps'),
             ],
             env={'RUSTDOCFLAGS': '-D warnings'},
-        )
+        ),
+        'c-interop': Job(
+            name='Check original C interoperability',
+            runs_on='ubuntu-latest',
+            steps=[
+                Checkout(submodules=True),
+                SetupRust(),
+                script(
+                    'sudo apt-get update\n'
+                    'sudo apt-get install -y libbz2-dev libhdf5-dev libtirpc-dev libxerces-c-dev zlib1g-dev\n',
+                    name='Install native build dependencies',
+                ),
+                script('python3 -B models/benchmarks/check_interop.py'),
+            ],
+        ),
     },
 )
 
@@ -71,5 +86,4 @@ release_please_workflow = Workflow(
 )
 
 if __name__ == '__main__':
-    ci_workflow.dump('.github/workflows/ci.yml')
-    release_please_workflow.dump('.github/workflows/release-please.yml')
+    sync({'ci.yml': ci_workflow, 'release-please.yml': release_please_workflow})

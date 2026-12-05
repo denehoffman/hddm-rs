@@ -40,38 +40,56 @@ def build_rust(directory):
     for name in ("crates", "demo"):
         shutil.copytree(ROOT / name, workspace / name)
 
+    worker_source = workspace / "crates" / "hddm-bench-worker"
+    (worker_source / "src").mkdir(parents=True)
+    shutil.copy2(BENCH / "worker.rs", worker_source / "src" / "main.rs")
+    (worker_source / "Cargo.toml").write_text(
+        '[package]\nname = "hddm-bench-worker"\nversion = "0.0.0"\n'
+        'edition.workspace = true\npublish = false\n\n[dependencies]\nhddm.workspace = true\n',
+        encoding="utf-8",
+    )
+
     target = directory / "cargo-target"
-    run_build(["cargo", "build", "--release", "--manifest-path", workspace / "Cargo.toml",
-               "--target-dir", target, "-p", "hddm", "-p", "hddm-rs"], cwd=ROOT)
+    cargo_build = ["cargo", "build", "--release", "--manifest-path", workspace / "Cargo.toml",
+                   "--target-dir", target]
+    run_build([*cargo_build, "-p", "hddm-rs"], cwd=ROOT)
     release = target / "release"
     generated = directory / "hddm_a.rs"
     run_build([release / "hddm-rs", MODEL, "-o", generated])
-    worker = directory / "rust-worker"
-    run_build(["rustc", "--edition=2024", "-C", "opt-level=3",
-               "-L", f"dependency={release / 'deps'}", "--extern", f"hddm={release / 'libhddm.rlib'}",
-               BENCH / "worker.rs", "-o", worker], cwd=ROOT,
+    run_build([*cargo_build, "-p", "hddm-bench-worker"], cwd=ROOT,
               env={**os.environ, "HDDM_BENCH_MODEL": str(generated)})
-    return worker
+    return release / "hddm-bench-worker"
 
 
-def build_reference(source, directory):
+def build_reference_tools(source, directory, *generators):
     build = directory / "build"
     run_build(["cmake", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
                "-DBUILD_SHARED_LIBS=OFF", "-DENABLE_ISTREAM_OVER_HTTP=OFF",
                "-DENABLE_ISTREAM_OVER_XROOTD=OFF"])
-    run_build(["cmake", "--build", build, "--parallel", "--target", "hddm-c", "hddm-cpp"])
-    for generator in ("hddm-c", "hddm-cpp"):
-        run_build([build / "src" / generator, MODEL], cwd=directory)
+    run_build(["cmake", "--build", build, "--parallel", "--target", *generators])
+    return build
 
+
+def build_c_worker(source, build, directory):
+    run_build([build / "src" / "hddm-c", MODEL], cwd=directory)
     cc = shlex.split(os.environ.get("CC", "cc"))
-    cxx = shlex.split(os.environ.get("CXX", "c++"))
     xdr_flags = []
     if sys.platform == "linux":
         xdr_flags = shlex.split(run_build(["pkg-config", "--cflags", "--libs", "libtirpc"]))
     includes = ["-I", directory, "-I", source / "src"]
-    c, cpp = directory / "c-worker", directory / "cpp-worker"
+    c = directory / "c-worker"
     run_build([*cc, "-std=gnu11", "-O3", "-DNDEBUG", *includes, BENCH / "worker.c",
                directory / "hddm_a.c", *xdr_flags, "-o", c])
+    return c
+
+
+def build_reference(source, directory):
+    build = build_reference_tools(source, directory, "hddm-c", "hddm-cpp")
+    c = build_c_worker(source, build, directory)
+    run_build([build / "src" / "hddm-cpp", MODEL], cwd=directory)
+    cxx = shlex.split(os.environ.get("CXX", "c++"))
+    includes = ["-I", directory, "-I", source / "src"]
+    cpp = directory / "cpp-worker"
     run_build([*cxx, "-std=c++20", "-O3", "-DNDEBUG", *includes,
                "-I", source / "xstream" / "include", BENCH / "worker.cpp",
                directory / "hddm_a++.cpp", build / "xstream" / "src" / "libxstream.a",

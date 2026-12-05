@@ -43,6 +43,30 @@ fn write_records(path: &str, count: i32) -> Result<(), hddm::HddmError> {
     output.finish()
 }
 
+fn write_sparse_records(path: &str) -> Result<(), hddm::HddmError> {
+    let mut output = model::create(path)?;
+    let forward_tof = [
+        None,
+        Some(model::ForwardTof { slab: vec![] }),
+        Some(model::ForwardTof {
+            slab: vec![model::Slab {
+                y: 1.25,
+                side: vec![],
+            }],
+        }),
+    ];
+    for (id, forward_tof) in forward_tof.into_iter().enumerate() {
+        output.write_record(&model::Hddm {
+            physics_event: model::PhysicsEvent {
+                event_no: id as i32,
+                run_no: RUN_NUMBER,
+                forward_tof,
+            },
+        })?;
+    }
+    output.finish()
+}
+
 fn read_records(path: &str) -> Result<(), Box<dyn Error>> {
     let mut input = model::open(path)?;
     let (mut count, mut checksum) = (0_u64, 0_u64);
@@ -58,10 +82,34 @@ fn read_records(path: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn copy_records(source: &str, destination: &str) -> Result<(), Box<dyn Error>> {
+    let mut input = model::open(source)?;
+    let mut output = model::create(destination)?;
+    let mut count = 0;
+    for record in input.records::<model::Hddm>()? {
+        output.write_record(&record?)?;
+        count += 1;
+    }
+    output.finish()?;
+    println!("{count}");
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
     match args.as_slice() {
         [_, mode, path] if mode == "read" => read_records(path)?,
+        [_, mode, path] if mode == "write-empty" => {
+            write_records(path, 0)?;
+            return Ok(());
+        }
+        [_, mode, path] if mode == "write-sparse" => {
+            write_sparse_records(path)?;
+            return Ok(());
+        }
+        [_, mode, source, destination] if mode == "copy" => {
+            return copy_records(source, destination);
+        }
         [_, mode, path, count] if mode == "write" => {
             let count = count.parse::<i32>()?;
             if count < 1 {
@@ -69,7 +117,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             write_records(path, count)?;
         }
-        _ => return Err("Usage: worker read FILE | write FILE RECORDS".into()),
+        _ => {
+            return Err(concat!(
+                "Usage: worker read FILE | write FILE RECORDS | write-empty FILE | ",
+                "write-sparse FILE | copy INPUT OUTPUT"
+            )
+            .into());
+        }
     }
     #[cfg(target_os = "linux")]
     {
