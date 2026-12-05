@@ -31,7 +31,7 @@ def run_build(command, **kwargs):
     return result.stdout
 
 
-def build_rust(directory):
+def build_rust_tools(directory):
     workspace = directory / "rust-workspace"
     workspace.mkdir()
     # Cargo may refresh the workspace lockfile when the local package versions change.
@@ -40,25 +40,34 @@ def build_rust(directory):
     for name in ("crates", "demo"):
         shutil.copytree(ROOT / name, workspace / name)
 
+    target = directory / "cargo-target"
+    cargo_build = ["cargo", "build", "--release", "--manifest-path", workspace / "Cargo.toml",
+                   "--target-dir", target]
+    run_build([*cargo_build, "-p", "hddm-rs"], cwd=ROOT)
+
     worker_source = workspace / "crates" / "hddm-bench-worker"
     (worker_source / "src").mkdir(parents=True)
-    shutil.copy2(BENCH / "worker.rs", worker_source / "src" / "main.rs")
     (worker_source / "Cargo.toml").write_text(
         '[package]\nname = "hddm-bench-worker"\nversion = "0.0.0"\n'
         'edition.workspace = true\npublish = false\n\n[dependencies]\nhddm.workspace = true\n',
         encoding="utf-8",
     )
 
-    target = directory / "cargo-target"
-    cargo_build = ["cargo", "build", "--release", "--manifest-path", workspace / "Cargo.toml",
-                   "--target-dir", target]
-    run_build([*cargo_build, "-p", "hddm-rs"], cwd=ROOT)
-    release = target / "release"
-    generated = directory / "hddm_a.rs"
-    run_build([release / "hddm-rs", MODEL, "-o", generated])
+    return cargo_build, target / "release", worker_source / "src" / "main.rs"
+
+
+def build_rust_worker(tools, directory, model, source):
+    cargo_build, release, main = tools
+    generated = directory / "model.rs"
+    run_build([release / "hddm-rs", model, "-o", generated])
+    shutil.copyfile(source, main)
     run_build([*cargo_build, "-p", "hddm-bench-worker"], cwd=ROOT,
               env={**os.environ, "HDDM_BENCH_MODEL": str(generated)})
     return release / "hddm-bench-worker"
+
+
+def build_rust(directory):
+    return build_rust_worker(build_rust_tools(directory), directory, MODEL, BENCH / "worker.rs")
 
 
 def build_reference_tools(source, directory, *generators):
@@ -70,22 +79,20 @@ def build_reference_tools(source, directory, *generators):
     return build
 
 
-def build_c_worker(source, build, directory):
-    run_build([build / "src" / "hddm-c", MODEL], cwd=directory)
+def build_c_worker(source, build, directory, model=MODEL, model_class="a", worker=BENCH / "worker.c"):
+    run_build([build / "src" / "hddm-c", model], cwd=directory)
     cc = shlex.split(os.environ.get("CC", "cc"))
     xdr_flags = []
     if sys.platform == "linux":
         xdr_flags = shlex.split(run_build(["pkg-config", "--cflags", "--libs", "libtirpc"]))
     includes = ["-I", directory, "-I", source / "src"]
     c = directory / "c-worker"
-    run_build([*cc, "-std=gnu11", "-O3", "-DNDEBUG", *includes, BENCH / "worker.c",
-               directory / "hddm_a.c", *xdr_flags, "-o", c])
+    run_build([*cc, "-std=gnu11", "-O3", "-DNDEBUG", *includes, worker,
+               directory / f"hddm_{model_class}.c", *xdr_flags, "-o", c])
     return c
 
 
-def build_reference(source, directory):
-    build = build_reference_tools(source, directory, "hddm-c", "hddm-cpp")
-    c = build_c_worker(source, build, directory)
+def build_cpp_worker(source, build, directory):
     run_build([build / "src" / "hddm-cpp", MODEL], cwd=directory)
     cxx = shlex.split(os.environ.get("CXX", "c++"))
     includes = ["-I", directory, "-I", source / "src"]
@@ -94,7 +101,12 @@ def build_reference(source, directory):
                "-I", source / "xstream" / "include", BENCH / "worker.cpp",
                directory / "hddm_a++.cpp", build / "xstream" / "src" / "libxstream.a",
                "-pthread", "-lz", "-lbz2", "-o", cpp])
-    return c, cpp
+    return cpp
+
+
+def build_reference(source, directory):
+    build = build_reference_tools(source, directory, "hddm-c", "hddm-cpp")
+    return build_c_worker(source, build, directory), build_cpp_worker(source, build, directory)
 
 
 def expected_read(records):

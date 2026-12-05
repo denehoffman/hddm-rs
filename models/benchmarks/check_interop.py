@@ -4,8 +4,33 @@ from pathlib import Path
 import sys
 import tempfile
 
-from run import (CHECK_RECORDS, DEFAULT_REFERENCES, build_c_worker, build_reference_tools,
-                 build_rust, payload, run_build)
+from run import (BENCH, CHECK_RECORDS, DEFAULT_REFERENCES, MODEL, build_c_worker, build_cpp_worker,
+                 build_reference_tools, build_rust_tools, build_rust_worker, payload, run_build)
+
+
+FIXTURES = BENCH / "fixtures"
+MODELS = {
+    "exam1x": "x",
+    "sample_mc": "mc",
+    "sample_s": "s",
+    "test1": "v",
+}
+# These templates format some attributes differently from hddm-c. The strict
+# single-fixture runs reproduce the C reader dropping branches from Rust output.
+C_HEADER_MODELS = {"sample_mc", "sample_s"}
+
+
+def check_copy(command, source, copy, description, records, *, expected=None):
+    report = run_build([*command, source, copy]).strip().splitlines()
+    count = report[-1] if report else ""
+    if count != str(records):
+        raise RuntimeError(f"{description} {count!r}, expected {records} records")
+    diagnostics = "\n".join(report[:-1])
+    if payload(copy) != payload(source if expected is None else expected):
+        raise RuntimeError(f"{description}, but re-encoding did not match the expected payload\n{diagnostics}".rstrip())
+    if diagnostics:
+        raise RuntimeError(f"{description} with unexpected diagnostics\n{diagnostics}")
+    print(f"{description} {records} records with matching payloads", flush=True)
 
 
 def check_exchange(directory, c, rust, fixture, records, write_mode):
@@ -21,22 +46,73 @@ def check_exchange(directory, c, rust, fixture, records, write_mode):
         source = originals[writer]
         copy = directory / f"{fixture}-{writer}-to-{reader}.hddm"
         description = f"{fixture}: {writer} wrote, {reader} decoded"
-        count = run_build([workers[reader], "copy", source, copy]).strip()
-        if count != str(records):
-            raise RuntimeError(f"{description} {count!r}, expected {records} records")
-        if payload(copy) != payload(source):
-            raise RuntimeError(f"{description}, but re-encoding changed the record payload")
-        print(f"{description} {records} records with matching payloads", flush=True)
+        check_copy([workers[reader], "copy"], source, copy, description, records)
 
     if payload(originals["C"]) != payload(originals["Rust"]):
         raise RuntimeError(f"{fixture}: C and Rust writers produced different record payloads")
+
+
+def check_cpp_exchange(directory, c, cpp, rust):
+    source = directory / "simple1-cpp.hddm"
+    run_build([cpp, "write", source, str(CHECK_RECORDS)])
+    for label, worker in (("C", c), ("Rust", rust)):
+        copy = directory / f"simple1-cpp-to-{label}.hddm"
+        check_copy([worker, "copy"], source, copy, f"simple1: C++ wrote, {label} decoded", CHECK_RECORDS)
+
+
+def check_model(source, build, tools, directory, model, model_class, *, use_c_header=False):
+    name = model.stem
+    case = directory / name
+    case.mkdir()
+    c = build_c_worker(source, build, case, model, model_class, FIXTURES / f"{name}.c")
+    rust = build_rust_worker(tools, case, model, FIXTURES / "worker.rs")
+
+    original = case / "from-c.hddm"
+    rewritten = case / "from-rust.hddm"
+    run_build([c, original])
+    check_copy([rust], original, rewritten, f"{name}: C wrote, Rust decoded", 2)
+    if use_c_header:
+        # Exercise the record payload in both directions while keeping the raw
+        # template's header compatibility available as a separate reproduction.
+        rust = build_rust_worker(tools, case, original, FIXTURES / "worker.rs")
+        check_copy([rust], original, rewritten, f"{name}: Rust decoded using the C header", 2)
+    check_copy([c], rewritten, case / "c-read-back.hddm", f"{name}: Rust wrote, C decoded", 2)
+
+
+def check_schema_evolution(source, build, tools, directory):
+    versions = {}
+    for version in ("base", "extended"):
+        case = directory / f"evolution-{version}"
+        case.mkdir()
+        model = FIXTURES / f"{case.name}.hddm"
+        c = build_c_worker(source, build, case, model, "e", FIXTURES / "evolution.c")
+        original = case / "from-c.hddm"
+        run_build([c, original])
+        versions[version] = (case, model, c, original)
+
+    for writer, reader in (("base", "extended"), ("extended", "base")):
+        original = versions[writer][3]
+        case, model, c, _ = versions[reader]
+        expected = case / "c-projection.hddm"
+        count = run_build([c, original, expected]).strip()
+        if count != "2":
+            raise RuntimeError(f"evolution: C projected {count!r}, expected 2 records")
+
+        rust = build_rust_worker(tools, case, model, FIXTURES / "worker.rs")
+        rewritten = case / "rust-projection.hddm"
+        check_copy([rust], original, rewritten, f"evolution: Rust projected {writer} to {reader}",
+                   2, expected=expected)
+        check_copy([c], rewritten, case / "c-read-back.hddm", f"evolution: C decoded Rust {reader}", 2)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Check HDDM file exchange with generated C bindings")
     parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCES["JeffersonLab"],
                         help="Upstream HDDM checkout, defaulting to the pinned Jefferson Lab submodule")
-    source = parser.parse_args().reference.expanduser().resolve()
+    parser.add_argument("--fixture", choices=[*MODELS, "bounded-lists"],
+                        help="Run one fixture against its original template in both directions")
+    args = parser.parse_args()
+    source = args.reference.expanduser().resolve()
     if sys.platform not in ("darwin", "linux"):
         parser.error("these checks require macOS or Linux")
     if not (source / "src" / "hddm-c.cpp").is_file():
@@ -45,13 +121,28 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="hddm-c-interop-") as scratch:
         directory = Path(scratch)
-        print("Building Rust bindings and the upstream C generator", flush=True)
-        build = build_reference_tools(source, directory, "hddm-c")
+        generators = ["hddm-c"] if args.fixture else ["hddm-c", "hddm-cpp"]
+        print(f"Building Rust bindings and upstream {' and '.join(generators)}", flush=True)
+        build = build_reference_tools(source, directory, *generators)
+        tools = build_rust_tools(directory)
+        if args.fixture == "bounded-lists":
+            check_model(source, build, tools, directory, FIXTURES / "bounded-lists.hddm", "b")
+            return
+        if args.fixture:
+            check_model(source, build, tools, directory, MODEL.parent / f"{args.fixture}.hddm",
+                        MODELS[args.fixture])
+            return
         c = build_c_worker(source, build, directory)
-        rust = build_rust(directory)
+        cpp = build_cpp_worker(source, build, directory)
+        rust = build_rust_worker(tools, directory, MODEL, BENCH / "worker.rs")
         check_exchange(directory, c, rust, "simple1-empty", 0, "write-empty")
         check_exchange(directory, c, rust, "simple1-sparse", 3, "write-sparse")
         check_exchange(directory, c, rust, "simple1-nested", CHECK_RECORDS, "write")
+        check_cpp_exchange(directory, c, cpp, rust)
+        for name, model_class in MODELS.items():
+            check_model(source, build, tools, directory, MODEL.parent / f"{name}.hddm", model_class,
+                        use_c_header=name in C_HEADER_MODELS)
+        check_schema_evolution(source, build, tools, directory)
 
 
 if __name__ == "__main__":

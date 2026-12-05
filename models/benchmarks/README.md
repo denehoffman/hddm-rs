@@ -29,4 +29,10 @@ git submodule update --init -- models/benchmarks/references/jeffersonlab
 just check-c-interop
 ```
 
-The CI check uses the same build dependencies and generates C and Rust bindings for `simple1.hddm`. Each writer produces a header-only file, a sparse file with an absent link and empty lists, and a 1,025-record nested file. The other implementation reads through EOF and re-encodes the decoded records. The check compares record counts and the entire binary payload to detect missing branches and changed values. It also compares the two writers' original payloads. Pass `--reference /path/to/HDDM` to check another upstream checkout.
+The CI check uses the same build dependencies as the benchmark. It reads each file through EOF and compares record counts and re-encoded binary payloads to detect missing branches and changed values.
+
+- `simple1` covers header-only, sparse, and nested files from C and Rust, plus uncompressed C++ output read by both implementations.
+- `sample_mc`, `sample_s`, `exam1x`, and `test1` cover the other bundled models. Their C-written records exercise GlueX event and geometry data, repeated tags, strings, fixed header attributes, and all eight wire types. `sample_mc` and `sample_s` also check Rust output using the C-generated header so the payload can be checked independently of textual header ordering.
+- The schema-evolution pair checks Rust's decoding against C when a populated optional branch is added or omitted, then checks that C reads the projected Rust output.
+
+Use `--reference /path/to/HDDM` to check another upstream checkout. `--fixture NAME` checks a single case against its original template in both directions. `--fixture sample_mc` and `--fixture sample_s` expose the known C header ordering incompatibility. `--fixture bounded-lists` reproduces Rust's current decoding failure on C output containing a finite repeated element.
