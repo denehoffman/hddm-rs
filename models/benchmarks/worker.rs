@@ -15,28 +15,33 @@ fn write_records(path: &str, count: i32) -> Result<(), hddm::HddmError> {
         let slabs = (0..SLABS)
             .map(|slab| model::Slab {
                 y: slab as f32 * 0.5,
-                side: (0..SIDES)
-                    .map(|side| model::Side {
-                        end: side as i32,
-                        hit: (0..HITS)
-                            .map(|hit| {
-                                let tick = id % 1024 + ((slab * SIDES + side) * HITS + hit) as i32;
-                                model::Hit {
-                                    d_e: (tick + 1) as f32 * 0.125,
-                                    t: tick as f32 * 0.25,
-                                }
-                            })
-                            .collect(),
-                    })
-                    .collect(),
+                side: Some(
+                    (0..SIDES)
+                        .map(|side| model::Side {
+                            end: side as i32,
+                            hit: Some(
+                                (0..HITS)
+                                    .map(|hit| {
+                                        let tick =
+                                            id % 1024 + ((slab * SIDES + side) * HITS + hit) as i32;
+                                        model::Hit {
+                                            d_e: (tick + 1) as f32 * 0.125,
+                                            t: tick as f32 * 0.25,
+                                        }
+                                    })
+                                    .collect(),
+                            ),
+                        })
+                        .collect(),
+                ),
             })
             .collect();
         let record = model::Hddm {
-            physics_event: model::PhysicsEvent {
+            physics_event: Some(model::PhysicsEvent {
                 event_no: id,
                 run_no: RUN_NUMBER,
-                forward_tof: Some(model::ForwardTof { slab: slabs }),
-            },
+                forward_tof: Some(model::ForwardTof { slab: Some(slabs) }),
+            }),
         };
         output.write_record(&record)?;
     }
@@ -47,22 +52,22 @@ fn write_sparse_records(path: &str) -> Result<(), hddm::HddmError> {
     let mut output = model::create(path)?.with_compression(hddm::Compression::None)?;
     let forward_tof = [
         None,
-        Some(model::ForwardTof { slab: vec![] }),
+        Some(model::ForwardTof { slab: Some(vec![]) }),
         Some(model::ForwardTof {
-            slab: vec![model::Slab {
+            slab: Some(vec![model::Slab {
                 y: 1.25,
-                side: vec![],
-            }],
+                side: None,
+            }]),
         }),
     ];
     for (id, forward_tof) in forward_tof.into_iter().enumerate() {
         output.set_compression(hddm::Compression::None)?;
         output.write_record(&model::Hddm {
-            physics_event: model::PhysicsEvent {
+            physics_event: Some(model::PhysicsEvent {
                 event_no: id as i32,
                 run_no: RUN_NUMBER,
                 forward_tof,
-            },
+            }),
         })?;
     }
     output.finish()
@@ -73,9 +78,12 @@ fn read_records(path: &str) -> Result<(), Box<dyn Error>> {
     let (mut count, mut checksum) = (0_u64, 0_u64);
     for record in input.records::<model::Hddm>()? {
         let record = record?;
-        let event = record.physics_event;
+        let event = record.physics_event.ok_or("missing physicsEvent")?;
         let tof = event.forward_tof.ok_or("missing forwardTOF")?;
-        let last_time = tof.slab[SLABS - 1].side[SIDES - 1].hit[HITS - 1].t;
+        let slabs = tof.slab.ok_or("missing slabs")?;
+        let sides = slabs[SLABS - 1].side.as_ref().ok_or("missing sides")?;
+        let hits = sides[SIDES - 1].hit.as_ref().ok_or("missing hits")?;
+        let last_time = hits[HITS - 1].t;
         checksum += event.event_no as u64 + event.run_no as u64 + (last_time * 4.0) as u64;
         count += 1;
     }

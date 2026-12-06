@@ -24,6 +24,25 @@ pub struct ElementDef {
     pub children: Vec<ElementDef>,
 }
 
+impl ElementDef {
+    /// Whether this element uses the HDDM list encoding.
+    pub fn is_repeated(&self) -> bool {
+        self.max_occurs.as_deref().is_some_and(|max| {
+            let max = max.trim();
+            max == "unbounded" || max.parse::<i32>().is_ok_and(|max| max > 1)
+        })
+    }
+
+    pub(crate) fn may_be_missing(&self) -> bool {
+        self.is_repeated()
+            || self
+                .min_occurs
+                .as_deref()
+                .and_then(|min| min.trim().parse::<u32>().ok())
+                == Some(0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributeDef {
     pub name: String,

@@ -1,6 +1,6 @@
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{Data, DeriveInput, Fields, parse_macro_input};
+use syn::{Data, DeriveInput, Fields, GenericArgument, PathArguments, Type, parse_macro_input};
 
 #[proc_macro_derive(HddmWrite, attributes(hddm))]
 pub fn derive_hddm_write(input: TokenStream) -> TokenStream {
@@ -27,6 +27,7 @@ fn is_primitive_type(ty: &syn::Type) -> bool {
 }
 fn field_kind(field: &syn::Field) -> FieldKind {
     match outer_type_name(&field.ty).as_deref() {
+        Some("Option") if wraps_vec(&field.ty) => FieldKind::OptionalList,
         Some("Option") => FieldKind::OptionalLink,
         Some("Vec") => FieldKind::List,
         _ if is_primitive_type(&field.ty) => FieldKind::Attr,
@@ -34,11 +35,30 @@ fn field_kind(field: &syn::Field) -> FieldKind {
     }
 }
 
+fn wraps_vec(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return false;
+    };
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return false;
+    };
+    let Some(GenericArgument::Type(Type::Path(inner))) = args.args.first() else {
+        return false;
+    };
+    inner.path.segments.last().is_some_and(|segment| {
+        segment.ident == "Vec" && matches!(segment.arguments, PathArguments::AngleBracketed(_))
+    })
+}
+
 enum FieldKind {
     Attr,
     OptionalLink,
     RequiredLink,
     List,
+    OptionalList,
 }
 
 fn expand_hddm_write(input: DeriveInput) -> proc_macro2::TokenStream {
@@ -69,6 +89,9 @@ fn expand_hddm_write(input: DeriveInput) -> proc_macro2::TokenStream {
             },
             FieldKind::List => quote! {
                 __hddm_writer.write_list(&self.#ident)?;
+            },
+            FieldKind::OptionalList => quote! {
+                __hddm_writer.write_optional_list(self.#ident.as_deref())?;
             },
         }
     });
@@ -118,6 +141,9 @@ fn expand_hddm_read(input: DeriveInput) -> proc_macro2::TokenStream {
             FieldKind::List => quote! {
                 #ident: __hddm_reader.read_list()?,
             },
+            FieldKind::OptionalList => quote! {
+                #ident: __hddm_reader.read_optional_list()?,
+            },
         }
     });
 
@@ -127,7 +153,7 @@ fn expand_hddm_read(input: DeriveInput) -> proc_macro2::TokenStream {
             FieldKind::Attr => {
                 quote! { let #ident = ::hddm::HddmPrimitiveRead::read_primitive(__hddm_reader)?; }
             }
-            FieldKind::OptionalLink => quote! { let mut #ident = None; },
+            FieldKind::OptionalLink | FieldKind::OptionalList => quote! { let mut #ident = None; },
             FieldKind::RequiredLink => quote! { let mut #ident = None; },
             FieldKind::List => quote! { let mut #ident = Vec::new(); },
         }
@@ -173,6 +199,19 @@ fn expand_hddm_read(input: DeriveInput) -> proc_macro2::TokenStream {
                     ..
                 } => {
                         #ident = __hddm_reader.read_list_planned(__hddm_child_plan)?;
+                    }
+                })
+            }
+            FieldKind::OptionalList => {
+                let index = child_index;
+                child_index += 1;
+                Some(quote! {
+                    ::hddm::ChildPlan::Decode {
+                        generated_index: #index,
+                        plan: __hddm_child_plan,
+                        ..
+                    } => {
+                        #ident = __hddm_reader.read_optional_list_planned(__hddm_child_plan)?;
                     }
                 })
             }

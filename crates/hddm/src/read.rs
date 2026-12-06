@@ -302,6 +302,13 @@ impl ElementReader {
         }
     }
 
+    /// Read a list, preserving the distinction between an absent and a zero-count list.
+    pub fn read_optional_list<T: HddmRead>(&mut self) -> HddmResult<Option<Vec<T>>> {
+        self.read_element(|element| {
+            element.read_optional(|contents| contents.read_items(T::read_contents))
+        })
+    }
+
     pub fn ensure_empty(&self) -> HddmResult<()> {
         if self.is_empty() {
             Ok(())
@@ -336,6 +343,17 @@ impl ElementReader {
     ) -> HddmResult<Vec<T>> {
         self.read_element(|element| {
             element.read_items(|contents| T::read_contents_planned(contents, plan))
+        })
+    }
+
+    pub fn read_optional_list_planned<T: HddmReadPlanned>(
+        &mut self,
+        plan: &ElementPlan,
+    ) -> HddmResult<Option<Vec<T>>> {
+        self.read_element(|element| {
+            element.read_optional(|contents| {
+                contents.read_items(|item| T::read_contents_planned(item, plan))
+            })
         })
     }
 }

@@ -53,6 +53,12 @@ fn build_element_plan(input: &ElementDef, generated: &ElementDef) -> HddmResult<
             input.name
         )));
     }
+    if input.is_repeated() != generated.is_repeated() {
+        return Err(HddmError::FormatError(format!(
+            "HDDM list encoding mismatch in element `{}`",
+            input.name
+        )));
+    }
 
     let mut children = Vec::new();
 
@@ -79,7 +85,7 @@ fn build_element_plan(input: &ElementDef, generated: &ElementDef) -> HddmResult<
             .iter()
             .any(|child| child.name == generated_child.name);
 
-        if !found && !is_optional_or_list(generated_child) {
+        if !found && !generated_child.may_be_missing() {
             return Err(HddmError::FormatError(format!(
                 "HDDM file is missing required child `{}` of `{}`",
                 generated_child.name, input.name
@@ -91,8 +97,4 @@ fn build_element_plan(input: &ElementDef, generated: &ElementDef) -> HddmResult<
         element_name: input.name.clone(),
         children,
     })
-}
-
-fn is_optional_or_list(elem: &ElementDef) -> bool {
-    elem.min_occurs.as_deref() == Some("0") || elem.max_occurs.as_deref() == Some("unbounded")
 }

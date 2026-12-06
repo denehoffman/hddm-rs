@@ -103,7 +103,7 @@ You can generate a file with Rust bindings directly from an HDDM model:
 hddm-rs sample_mc.hddm -o hddm_s.rs
 ```
 
-This will generate a new Rust file that contains structs for each field in the model as well as some convenience methods for reading/writing files.
+This generates Rust structs and convenience functions for opening and creating files. A child link is `Option<T>`. A repeated child, including one with a finite `maxOccurs` greater than one, is `Option<Vec<T>>`. For repeated children, `None` represents an absent list and `Some(vec![])` represents a present list with zero entries.
 
 #### Using `build.rs`
 

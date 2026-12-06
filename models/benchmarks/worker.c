@@ -57,6 +57,8 @@ static int write_sparse_records(char *path)
         event->runNo = RUN_NUMBER;
         if (id > 0)
             event->forwardTOF = make_a_ForwardTOF();
+        if (id == 1)
+            event->forwardTOF->slabs = make_a_Slabs(1);
         if (id == 2) {
             a_Slabs_t *slabs = event->forwardTOF->slabs = make_a_Slabs(1);
             slabs->mult = 1;

@@ -31,8 +31,9 @@ just check-c-interop
 
 The CI check uses the same build dependencies as the benchmark. It reads each file through EOF and compares record counts and re-encoded binary payloads to detect missing branches and changed values.
 
-- `simple1` covers header-only, sparse, and nested files from C and Rust, plus uncompressed file exchange in both directions between C++ and Rust. The C reader also checks the C++ output.
+- `simple1` covers header-only, sparse, and nested files from C and Rust, including absent lists and present lists with zero entries. It also checks uncompressed exchange in both directions between C++ and Rust. The C reader also checks the C++ output.
 - `sample_mc`, `sample_s`, `exam1x`, and `test1` cover the other bundled models. Their C-written records exercise GlueX event and geometry data, repeated tags, strings, fixed header attributes, and all eight wire types. For `sample_mc` and `sample_s`, the fixture also checks that the original C++ reader decodes the Rust-written header and payload.
-- The schema-evolution pair checks Rust's decoding against C when a populated optional branch is added or omitted, then checks that C reads the projected Rust output.
+- `bounded-lists` checks a finite repeated child and a C-written record whose required parent link is absent. Both C and C++ read back the Rust output.
+- The schema-evolution pair checks Rust's decoding against C when a populated optional branch is added or omitted. It includes a bounded list with a zero-count record, then checks that C reads the projected Rust output.
 
-Use `--reference /path/to/HDDM` to check another upstream checkout. `--fixture NAME` checks a single case against its original template in both directions. `--fixture bounded-lists` reproduces Rust's current decoding failure on C output containing a finite repeated element.
+Use `--reference /path/to/HDDM` to check another upstream checkout. `--fixture NAME` checks a single case against its original template in both directions.

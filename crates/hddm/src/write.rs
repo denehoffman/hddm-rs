@@ -80,8 +80,13 @@ impl<W: Write> HddmWriter<W> {
     }
 
     pub fn write_list<T: HddmWrite>(&mut self, items: &[T]) -> HddmResult<()> {
+        self.write_optional_list((!items.is_empty()).then_some(items))
+    }
+
+    /// Write an absent list or a present list with its count, including zero.
+    pub fn write_optional_list<T: HddmWrite>(&mut self, items: Option<&[T]>) -> HddmResult<()> {
         self.write_element(|w| {
-            if !items.is_empty() {
+            if let Some(items) = items {
                 w.write_i32(items.len() as i32)?;
 
                 for item in items {

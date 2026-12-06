@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+
 use anyhow::bail;
-use hddm::header::{ElementDef, HddmModel};
+use hddm::header::{ElementDef, HddmModel, is_hddm_type};
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use indexmap::IndexMap;
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 fn raw_string_literal(s: &str) -> proc_macro2::TokenStream {
@@ -16,19 +18,35 @@ fn raw_string_literal(s: &str) -> proc_macro2::TokenStream {
 }
 
 pub fn generate_rust(model: &HddmModel, model_text: &str) -> anyhow::Result<String> {
-    let mut structs: IndexMap<String, ElementDef> = IndexMap::new();
+    if model.root.name != "HDDM" {
+        bail!("expected an HDDM root element");
+    }
+    let mut structs = IndexMap::new();
     collect_unique_structs(&model.root, &mut structs)?;
 
-    let generated = structs.values().map(generate_struct);
+    let mut used: HashSet<_> = ["Hddm", "Root", "Vec", "Some", "None", "Ok", "Err"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let names: IndexMap<_, _> = structs
+        .keys()
+        .map(|&name| {
+            let ident = if name == "HDDM" {
+                format_ident!("Hddm")
+            } else {
+                allocate_ident(name.to_upper_camel_case(), "Element", &mut used)
+            };
+            (name, ident)
+        })
+        .collect();
+    let generated = structs.values().map(|elem| generate_struct(elem, &names));
 
     let hddm_class = model.class_name.as_deref().unwrap_or("");
     let model_lit = raw_string_literal(model_text);
     let class_lit = proc_macro2::Literal::string(hddm_class);
-    let root_ident = struct_ident(&model.root.name);
+    let root_ident = &names[model.root.name.as_str()];
 
     let tokens = quote! {
-        use ::hddm::{HddmRead, HddmWrite};
-
         #[allow(dead_code)]
         pub const MODEL: &str = #model_lit;
         #[allow(dead_code)]
@@ -73,24 +91,72 @@ pub fn generate_rust(model: &HddmModel, model_text: &str) -> anyhow::Result<Stri
     Ok(prettyplease::unparse(&file))
 }
 
-fn collect_unique_structs(
-    elem: &ElementDef,
-    out: &mut IndexMap<String, ElementDef>,
+fn collect_unique_structs<'a>(
+    elem: &'a ElementDef,
+    out: &mut IndexMap<&'a str, &'a ElementDef>,
 ) -> anyhow::Result<()> {
+    validate_element(elem)?;
     for child in &elem.children {
         collect_unique_structs(child, out)?;
     }
 
-    let name = struct_name_string(&elem.name);
-
+    let name = elem.name.as_str();
     if let Some(existing) = out.get(&name) {
         if !same_struct_shape(existing, elem) {
-            bail!("struct name collision for `{name}` with incompatible shapes");
+            bail!("HDDM element `{name}` is declared with incompatible record shapes");
         }
     } else {
-        out.insert(name, elem.clone());
+        out.insert(name, elem);
     }
 
+    Ok(())
+}
+
+fn validate_element(elem: &ElementDef) -> anyhow::Result<()> {
+    let parse = |name: &str, value: &str| -> anyhow::Result<u32> {
+        let Ok(count) = value.trim().parse::<u32>() else {
+            bail!("invalid {name} `{value}` on HDDM element `{}`", elem.name);
+        };
+        Ok(count)
+    };
+    let min = elem
+        .min_occurs
+        .as_deref()
+        .map_or(Ok(1), |min| parse("minOccurs", min))?;
+    let max = match elem.max_occurs.as_deref().map(str::trim) {
+        None => 1,
+        Some("unbounded") => i32::MAX as u32,
+        Some(max) => parse("maxOccurs", max)?,
+    };
+    if max == 0 || min > max || max > i32::MAX as u32 {
+        bail!(
+            "invalid occurrence range {min}..={max} on HDDM element `{}`",
+            elem.name
+        );
+    }
+    if elem.name == "HDDM" && (min != 1 || max != 1) {
+        bail!("the HDDM root must occur once per record");
+    }
+    for attr in &elem.attributes {
+        if !is_hddm_type(&attr.ty) {
+            bail!(
+                "unsupported HDDM type `{}` for `{}.{}`",
+                attr.ty,
+                elem.name,
+                attr.name
+            );
+        }
+    }
+    let mut children = HashSet::new();
+    for child in &elem.children {
+        if !children.insert(child.name.as_str()) {
+            bail!(
+                "duplicate child `{}` in HDDM element `{}`",
+                child.name,
+                elem.name
+            );
+        }
+    }
     Ok(())
 }
 
@@ -98,29 +164,33 @@ fn same_struct_shape(a: &ElementDef, b: &ElementDef) -> bool {
     a.name == b.name
         && a.attributes == b.attributes
         && a.children.len() == b.children.len()
-        && a.children.iter().zip(&b.children).all(|(ac, bc)| {
-            ac.name == bc.name && ac.min_occurs == bc.min_occurs && ac.max_occurs == bc.max_occurs
-        })
+        && a.children
+            .iter()
+            .zip(&b.children)
+            .all(|(ac, bc)| ac.name == bc.name && ac.is_repeated() == bc.is_repeated())
 }
-fn generate_struct(elem: &ElementDef) -> TokenStream {
-    let name = struct_ident(&elem.name);
-    let attr_fields = elem.attributes.iter().map(|attr| {
-        let field = field_ident(&attr.name);
-        let ty = rust_type(&attr.ty);
-        quote! {
-            pub #field: #ty,
-        }
-    });
+fn generate_struct(elem: &ElementDef, names: &IndexMap<&str, Ident>) -> TokenStream {
+    let name = &names[elem.name.as_str()];
+    let mut used = HashSet::new();
+    let attr_fields: Vec<_> = elem
+        .attributes
+        .iter()
+        .map(|attr| {
+            let field = allocate_ident(attr.name.to_snake_case(), "field", &mut used);
+            let ty = rust_type(&attr.ty);
+            quote! {
+                pub #field: #ty,
+            }
+        })
+        .collect();
 
     let child_fields = elem.children.iter().map(|child| {
-        let field = field_ident(&child.name);
-        let child_ty = struct_ident(&child.name);
-        let ty = if child.max_occurs.as_deref() == Some("unbounded") {
-            quote! { Vec<#child_ty> }
-        } else if child.min_occurs.as_deref() == Some("0") {
-            quote! { Option<#child_ty> }
+        let field = allocate_ident(child.name.to_snake_case(), "field", &mut used);
+        let child_ty = &names[child.name.as_str()];
+        let ty = if child.is_repeated() {
+            quote! { ::std::option::Option<::std::vec::Vec<#child_ty>> }
         } else {
-            quote! { #child_ty }
+            quote! { ::std::option::Option<#child_ty> }
         };
 
         quote! {
@@ -132,7 +202,7 @@ fn generate_struct(elem: &ElementDef) -> TokenStream {
         #[allow(dead_code)]
         #[allow(non_snake_case)]
         #[allow(non_camel_case_types)]
-        #[derive(Debug, Clone, PartialEq, HddmRead, HddmWrite)]
+        #[derive(Debug, Clone, PartialEq, ::hddm::HddmRead, ::hddm::HddmWrite)]
         pub struct #name {
             #(#attr_fields)*
             #(#child_fields)*
@@ -140,24 +210,27 @@ fn generate_struct(elem: &ElementDef) -> TokenStream {
     }
 }
 
-fn struct_name_string(name: &str) -> String {
-    if name == "HDDM" {
-        "Hddm".to_string()
-    } else {
-        name.to_upper_camel_case()
+fn allocate_ident(preferred: String, fallback: &str, used: &mut HashSet<String>) -> Ident {
+    let base = [
+        preferred.clone(),
+        format!("{preferred}_"),
+        format!("_{preferred}"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate != "gen" && syn::parse_str::<Ident>(candidate).is_ok())
+    .unwrap_or_else(|| fallback.to_owned());
+    let ident = format_ident!("{base}");
+    if used.insert(ident.to_string()) {
+        return ident;
     }
-}
-
-fn struct_ident(name: &str) -> proc_macro2::Ident {
-    format_ident!("{}", struct_name_string(name))
-}
-
-fn field_ident(name: &str) -> proc_macro2::Ident {
-    let mut field = name.to_snake_case();
-    while syn::parse_str::<syn::Ident>(&field).is_err() {
-        field.push('_');
+    let mut suffix = 2;
+    loop {
+        let ident = format_ident!("{base}_{suffix}");
+        if used.insert(ident.to_string()) {
+            return ident;
+        }
+        suffix += 1;
     }
-    format_ident!("{}", field)
 }
 
 fn rust_type(ty: &str) -> TokenStream {
@@ -167,10 +240,77 @@ fn rust_type(ty: &str) -> TokenStream {
         "float" => quote! { f32 },
         "double" => quote! { f64 },
         "boolean" => quote! { bool },
-        "string" | "anyURI" => quote! { String },
+        "string" | "anyURI" => quote! { ::std::string::String },
         "Particle_t" => quote! { ::hddm::Particle },
-        other => quote! {
-            compile_error!(concat!("unsupported HDDM type: ", #other))
-        },
+        _ => unreachable!("attribute types are checked before generation"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn generate(template: &str) -> anyhow::Result<String> {
+        let (model, _) = hddm::header::read_hddm_header_from_bytes(template.as_bytes())?;
+        generate_rust(&model, template)
+    }
+
+    #[test]
+    fn generates_links_and_bounded_lists_that_can_be_absent() -> anyhow::Result<()> {
+        let output = generate(
+            "<HDDM class='b'><event><measurement maxOccurs='2' value='double'/></event></HDDM>",
+        )?;
+        assert!(output.contains("pub event: ::std::option::Option<Event>"));
+        assert!(output.contains("Option<::std::vec::Vec<Measurement>>"));
+        Ok(())
+    }
+
+    #[test]
+    fn disambiguates_rust_names_without_mixing_up_xml_elements() -> anyhow::Result<()> {
+        let output = generate(
+            "<HDDM class='names'><event fooBar='int' foo_bar='double' gen='int' type='string'>\
+             <fooBar x='int'/><foo_bar y='double'/><root/><vec/><_1/></event></HDDM>",
+        )?;
+        assert!(output.contains("pub struct FooBar {"));
+        assert!(output.contains("pub struct FooBar_2 {"));
+        assert!(output.contains("pub foo_bar: i32"));
+        assert!(output.contains("pub foo_bar_2: f64"));
+        assert!(output.contains("pub foo_bar_3: ::std::option::Option<FooBar>"));
+        assert!(output.contains("pub foo_bar_4: ::std::option::Option<FooBar_2>"));
+        assert!(output.contains("pub gen_: i32"));
+        assert!(output.contains("pub type_: ::std::string::String"));
+        assert!(output.contains("pub struct Root_2"));
+        assert!(output.contains("pub struct Vec_2"));
+        assert!(output.contains("pub struct _1"));
+        Ok(())
+    }
+
+    #[test]
+    fn reports_invalid_bounds_and_conflicting_shapes_during_generation() {
+        for (template, message) in [
+            (
+                "<HDDM class='b'><event maxOccurs='many'/></HDDM>",
+                "invalid maxOccurs",
+            ),
+            (
+                "<HDDM class='b'><event minOccurs='3' maxOccurs='2'/></HDDM>",
+                "invalid occurrence range",
+            ),
+            (
+                "<HDDM class='b'><event/><event/></HDDM>",
+                "duplicate child `event`",
+            ),
+            (
+                "<HDDM class='b'><left><event x='int'/></left><right><event y='int'/></right></HDDM>",
+                "HDDM element `event` is declared with incompatible record shapes",
+            ),
+        ] {
+            assert!(
+                generate(template)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message)
+            );
+        }
     }
 }

@@ -15,7 +15,7 @@ MODELS = {
     "sample_s": "s",
     "test1": "v",
 }
-CPP_HEADER_MODELS = {"sample_mc", "sample_s"}
+CPP_OUTPUT_MODELS = {"sample_mc", "sample_s", "bounded-lists"}
 
 
 def check_copy(command, source, copy, description, records, *, expected=None):
@@ -73,10 +73,14 @@ def check_model(source, build, tools, directory, model, model_class):
     run_build([c, original])
     check_copy([rust], original, rewritten, f"{name}: C wrote, Rust decoded", 2)
     check_copy([c], rewritten, case / "c-read-back.hddm", f"{name}: Rust wrote, C decoded", 2)
-    if name in CPP_HEADER_MODELS:
+    if name in CPP_OUTPUT_MODELS:
         cpp = build_cpp_worker(source, build, case, model, model_class, FIXTURES / "copy.cpp",
                                optimization="-O0")
         check_copy([cpp], rewritten, case / "cpp-read-back.hddm", f"{name}: Rust wrote, C++ decoded", 2)
+
+
+def check_bounded_lists(source, build, tools, directory):
+    check_model(source, build, tools, directory, FIXTURES / "bounded-lists.hddm", "b")
 
 
 def check_schema_evolution(source, build, tools, directory):
@@ -122,13 +126,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hddm-c-interop-") as scratch:
         directory = Path(scratch)
         generators = ["hddm-c"]
-        if args.fixture is None or args.fixture in CPP_HEADER_MODELS:
+        if args.fixture is None or args.fixture in CPP_OUTPUT_MODELS:
             generators.append("hddm-cpp")
         print(f"Building Rust bindings and upstream {' and '.join(generators)}", flush=True)
         build = build_reference_tools(source, directory, *generators)
         tools = build_rust_tools(directory)
         if args.fixture == "bounded-lists":
-            check_model(source, build, tools, directory, FIXTURES / "bounded-lists.hddm", "b")
+            check_bounded_lists(source, build, tools, directory)
             return
         if args.fixture:
             check_model(source, build, tools, directory, MODEL.parent / f"{args.fixture}.hddm",
@@ -143,6 +147,7 @@ def main():
         check_cpp_exchange(directory, c, cpp, rust, rust_output)
         for name, model_class in MODELS.items():
             check_model(source, build, tools, directory, MODEL.parent / f"{name}.hddm", model_class)
+        check_bounded_lists(source, build, tools, directory)
         check_schema_evolution(source, build, tools, directory)
 
 

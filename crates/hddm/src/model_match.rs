@@ -23,6 +23,12 @@ fn validate_element(input: &ElementDef, generated: &ElementDef) -> HddmResult<()
     }
 
     validate_attributes(&input.attributes, &generated.attributes, &input.name)?;
+    if input.is_repeated() != generated.is_repeated() {
+        return Err(HddmError::FormatError(format!(
+            "HDDM list encoding mismatch in element `{}`",
+            input.name
+        )));
+    }
 
     for generated_child in &generated.children {
         let matching_input = input
@@ -33,7 +39,7 @@ fn validate_element(input: &ElementDef, generated: &ElementDef) -> HddmResult<()
         match matching_input {
             Some(input_child) => validate_element(input_child, generated_child)?,
             None => {
-                if !is_optional_or_list(generated_child) {
+                if !generated_child.may_be_missing() {
                     return Err(HddmError::FormatError(format!(
                         "HDDM file is missing required child `{}` of `{}`",
                         generated_child.name, input.name
@@ -59,8 +65,4 @@ fn validate_attributes(
     }
 
     Ok(())
-}
-
-fn is_optional_or_list(elem: &ElementDef) -> bool {
-    elem.min_occurs.as_deref() == Some("0") || elem.max_occurs.as_deref() == Some("unbounded")
 }

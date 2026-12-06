@@ -2,6 +2,6 @@
 <HDDM class="e" version="2.0" xmlns="http://www.gluex.org/hddm">
   <event number="int">
     <note minOccurs="0" text="string" />
-    <measurement value="double" />
+    <measurement maxOccurs="2" value="double" />
   </event>
 </HDDM>

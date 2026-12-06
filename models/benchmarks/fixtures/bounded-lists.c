@@ -6,6 +6,8 @@
 static FixtureRecord *make_record(int index)
 {
     b_HDDM_t *record = make_b_HDDM();
+    if (index == 1)
+        return record;
     b_Event_t *event = record->event = make_b_Event();
     event->number = index;
     b_Measurements_t *measurements = event->measurements = make_b_Measurements(2);
