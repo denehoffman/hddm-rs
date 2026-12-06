@@ -15,7 +15,7 @@ MODELS = {
     "sample_s": "s",
     "test1": "v",
 }
-CPP_OUTPUT_MODELS = {"sample_mc", "sample_s", "bounded-lists"}
+CPP_OUTPUT_MODELS = {"sample_mc", "sample_s", "test1", "bounded-lists"}
 
 
 def check_copy(command, source, copy, description, records, *, expected=None):
@@ -67,16 +67,31 @@ def check_model(source, build, tools, directory, model, model_class):
     case.mkdir()
     c = build_c_worker(source, build, case, model, model_class, FIXTURES / f"{name}.c")
     rust = build_rust_worker(tools, case, model, FIXTURES / "worker.rs")
-
-    original = case / "from-c.hddm"
-    rewritten = case / "from-rust.hddm"
-    run_build([c, original])
-    check_copy([rust], original, rewritten, f"{name}: C wrote, Rust decoded", 2)
-    check_copy([c], rewritten, case / "c-read-back.hddm", f"{name}: Rust wrote, C decoded", 2)
+    cpp = None
     if name in CPP_OUTPUT_MODELS:
         cpp = build_cpp_worker(source, build, case, model, model_class, FIXTURES / "copy.cpp",
                                optimization="-O0")
-        check_copy([cpp], rewritten, case / "cpp-read-back.hddm", f"{name}: Rust wrote, C++ decoded", 2)
+
+    if name == "test1":
+        for limits, c_command in (("stock", [c]), ("configured", ["env", "HDDM_FIXTURE_LARGE=1", c])):
+            sized_case = case / limits
+            sized_case.mkdir()
+            check_model_exchange(sized_case, f"{name}-{limits}", c_command, rust, cpp, 4)
+    else:
+        check_model_exchange(case, name, [c], rust, cpp, 2)
+
+
+def check_model_exchange(directory, name, c_command, rust, cpp, records):
+    original = directory / "from-c.hddm"
+    rewritten = directory / "from-rust.hddm"
+    run_build([*c_command, original])
+    check_copy([rust], original, rewritten, f"{name}: C wrote, Rust decoded", records)
+    check_copy(c_command, rewritten, directory / "c-read-back.hddm", f"{name}: Rust wrote, C decoded", records)
+    if cpp is not None:
+        cpp_output = directory / "cpp-read-back.hddm"
+        check_copy([cpp], rewritten, cpp_output, f"{name}: Rust wrote, C++ decoded", records)
+        check_copy([rust], cpp_output, directory / "rust-read-back.hddm",
+                   f"{name}: C++ wrote, Rust decoded", records)
 
 
 def check_bounded_lists(source, build, tools, directory):

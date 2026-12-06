@@ -4,6 +4,7 @@ pub(crate) mod model_match;
 pub(crate) mod particles;
 pub(crate) mod plan;
 pub(crate) mod read;
+mod string;
 pub(crate) mod write;
 pub(crate) mod xdr;
 
@@ -11,8 +12,8 @@ pub mod prelude {
     pub use crate::{
         ChildPlan, Compression, ElementPlan, ElementReader, HddmError, HddmFileReader,
         HddmFileWriter, HddmModel, HddmPrimitiveRead, HddmPrimitiveWrite, HddmRead,
-        HddmReadPlanned, HddmReader, HddmResult, HddmSchema, HddmWrite, HddmWriter, ModelPlan,
-        build_model_plan, validate_models,
+        HddmReadPlanned, HddmReader, HddmResult, HddmSchema, HddmString, HddmWrite, HddmWriter,
+        ModelPlan, build_model_plan, validate_models,
     };
 }
 
@@ -31,6 +32,7 @@ pub use model_match::validate_models;
 pub use particles::Particle;
 pub use plan::{ChildPlan, ElementPlan, ModelPlan, build_model_plan};
 pub use read::{ElementReader, HddmPrimitiveRead, HddmRead, HddmReadPlanned, HddmReader};
+pub use string::HddmString;
 pub use write::{HddmPrimitiveWrite, HddmWrite, HddmWriter};
 
 use crate::{

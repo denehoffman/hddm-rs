@@ -1,10 +1,13 @@
-use std::{fs, io::Write};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+};
 
 use bzip2::{Compression as BzCompression, write::BzEncoder};
 use flate2::{Compression as FlateCompression, write::ZlibEncoder};
 use hddm::{
-    Compression, ElementReader, HddmError, HddmFile, HddmRead, HddmResult, HddmSchema, HddmWrite,
-    HddmWriter,
+    Compression, ElementReader, HddmError, HddmFile, HddmPrimitiveRead, HddmPrimitiveWrite,
+    HddmRead, HddmResult, HddmSchema, HddmString, HddmWrite, HddmWriter, Particle,
 };
 
 const MODEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -578,5 +581,110 @@ fn failed_write_does_not_emit_a_record_or_poison_reused_buffers() -> HddmResult<
     let mut input = HddmFile::open(path.path())?;
     let decoded: HddmResult<Vec<_>> = input.records::<Hddm>()?.collect();
     assert_eq!(decoded?, events);
+    Ok(())
+}
+
+#[test]
+fn preserves_raw_particle_codes() {
+    for code in [i32::MIN, -1, 0, 8, 199, i32::MAX] {
+        assert_eq!(i32::from(Particle::from(code)), code);
+    }
+    assert_eq!(Particle::from(0), Particle::UnknownParticle);
+    assert_eq!(Particle::from(8), Particle::PiPlus);
+}
+
+#[test]
+fn rejects_embedded_nul_before_writing_a_string() -> HddmResult<()> {
+    let mut writer = HddmWriter::new(Vec::new());
+    assert!(matches!(
+        writer.write_string("a\0b"),
+        Err(HddmError::IoError(error)) if error.kind() == ErrorKind::InvalidInput
+    ));
+    assert!(matches!(
+        HddmString::from("a\0b").write_primitive(&mut writer),
+        Err(HddmError::IoError(error)) if error.kind() == ErrorKind::InvalidInput
+    ));
+    writer.write_string("abc")?;
+    assert_eq!(writer.into_inner(), b"\0\0\0\x03abc\0");
+    Ok(())
+}
+
+#[test]
+fn reads_length_delimited_strings_with_embedded_nuls() -> HddmResult<()> {
+    let mut reader = ElementReader::from_payload(b"\0\0\0\x03a\0b\0".to_vec());
+    assert_eq!(HddmString::read_primitive(&mut reader)?.as_bytes(), b"a\0b");
+    reader.ensure_empty()
+}
+
+#[test]
+fn rejects_strings_that_exceed_their_element() {
+    for invalid in [&b"\xff\xff\xff\xff"[..], &b"\0\0\0\x01a"[..]] {
+        let mut reader = ElementReader::from_payload(invalid.to_vec());
+        assert!(matches!(
+            HddmString::read_primitive(&mut reader),
+            Err(HddmError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof
+        ));
+    }
+}
+
+#[test]
+fn rejects_an_oversized_list_before_encoding_items() {
+    #[derive(Clone, Copy)]
+    struct Item;
+
+    impl HddmWrite for Item {
+        fn write_contents<W: Write>(&self, _: &mut HddmWriter<W>) -> HddmResult<()> {
+            panic!("the list count must be checked before encoding items");
+        }
+    }
+
+    let items = [Item; i32::MAX as usize + 1];
+    let mut writer = HddmWriter::new(Vec::new());
+    assert!(matches!(
+        writer.write_optional_list(Some(&items)),
+        Err(HddmError::FormatError(_))
+    ));
+    assert!(writer.into_inner().is_empty());
+}
+
+#[test]
+fn rejects_invalid_record_frames_before_emitting_bytes() -> HddmResult<()> {
+    struct RawFrame(&'static [i32]);
+
+    impl HddmWrite for RawFrame {
+        fn write_contents<W: Write>(&self, _: &mut HddmWriter<W>) -> HddmResult<()> {
+            unreachable!();
+        }
+
+        fn write_hddm<W: Write>(&self, writer: &mut HddmWriter<W>) -> HddmResult<()> {
+            for word in self.0 {
+                writer.write_i32(*word)?;
+            }
+            Ok(())
+        }
+    }
+
+    let path = tempfile::NamedTempFile::new()?;
+    let mut output = HddmFile::create(path.path(), MODEL)?;
+    for frame in [
+        RawFrame(&[]),
+        RawFrame(&[0]),
+        RawFrame(&[1, 8, 0, 0]),
+        RawFrame(&[8, 0]),
+        RawFrame(&[4, 0, 0]),
+        RawFrame(&[-4, 0]),
+    ] {
+        assert!(matches!(
+            output.write_record(&frame),
+            Err(HddmError::FormatError(_))
+        ));
+    }
+    let sparse_event = Hddm { student: None };
+    output.write_record(&sparse_event)?;
+    output.finish()?;
+
+    let mut input = HddmFile::open(path.path())?;
+    assert_eq!(input.read_record::<Hddm>()?, Some(sparse_event));
+    assert_eq!(input.read_record::<Hddm>()?, None);
     Ok(())
 }

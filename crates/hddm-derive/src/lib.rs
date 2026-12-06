@@ -22,7 +22,16 @@ fn is_primitive_type(ty: &syn::Type) -> bool {
     };
     matches!(
         name.as_str(),
-        "i32" | "u32" | "i64" | "u64" | "f32" | "f64" | "bool" | "String" | "Particle"
+        "i32"
+            | "u32"
+            | "i64"
+            | "u64"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "String"
+            | "HddmString"
+            | "Particle"
     )
 }
 fn field_kind(field: &syn::Field) -> FieldKind {

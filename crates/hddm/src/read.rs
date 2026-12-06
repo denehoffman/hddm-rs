@@ -8,8 +8,9 @@ use bzip2::read::BzDecoder;
 use flate2::read::ZlibDecoder;
 
 use crate::{
-    Compression, ElementPlan, HddmError, HddmResult, K_BZ2_COMPRESSION, K_Z_COMPRESSION,
-    xdr::XdrReader,
+    Compression, ElementPlan, HddmError, HddmResult, HddmString, K_BZ2_COMPRESSION,
+    K_Z_COMPRESSION,
+    xdr::{XdrReader, padding},
 };
 
 pub struct HddmReader<R: Read> {
@@ -275,7 +276,17 @@ impl ElementReader {
     }
 
     pub fn read_string(&mut self) -> HddmResult<String> {
-        self.reader.read_string()
+        let string = self.read_hddm_string()?;
+        String::from_utf8(string.into_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
+    }
+
+    fn read_hddm_string(&mut self) -> HddmResult<HddmString> {
+        let len = self.read_u32()? as usize;
+        let range = self.take_range(len)?;
+        self.take_range(padding(len))?;
+        let payload = self.reader.xdr.inner.get_ref();
+        Ok(payload.as_ref()[range].to_vec().into())
     }
 
     pub fn read_link<T: HddmRead>(&mut self) -> HddmResult<Option<T>> {
@@ -419,6 +430,12 @@ impl HddmPrimitiveRead for bool {
 impl HddmPrimitiveRead for String {
     fn read_primitive(r: &mut ElementReader) -> HddmResult<String> {
         r.read_string()
+    }
+}
+
+impl HddmPrimitiveRead for HddmString {
+    fn read_primitive(r: &mut ElementReader) -> HddmResult<Self> {
+        r.read_hddm_string()
     }
 }
 

@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 use std::io::{self, Read, Write};
 
+pub(crate) fn padding(len: usize) -> usize {
+    (4 - len % 4) % 4
+}
+
 pub(crate) struct XdrWriter<W: Write> {
     pub(crate) inner: W,
 }
@@ -10,12 +14,21 @@ impl<W: Write> XdrWriter<W> {
     }
 
     pub(crate) fn write_string(&mut self, value: &str) -> io::Result<()> {
-        let bytes = value.as_bytes();
-        let bytes_len = bytes.len() as u32;
-        self.write_all(&bytes_len.to_be_bytes())?;
+        self.write_string_bytes(value.as_bytes())
+    }
+
+    pub(crate) fn write_string_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "HDDM string too large"))?;
+        if bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HDDM string contains an embedded NUL byte",
+            ));
+        }
+        self.write_u32(len)?;
         self.write_all(bytes)?;
-        self.write_all(&vec![0u8; (4 - (bytes_len as usize % 4)) % 4])?;
-        Ok(())
+        self.write_all(&[0; 3][..padding(bytes.len())])
     }
 
     pub(crate) fn write_u32(&mut self, value: u32) -> io::Result<()> {
@@ -70,11 +83,9 @@ impl<R: Read> XdrReader<R> {
         let string_len = self.read_u32()? as usize;
         let mut bytes = vec![0u8; string_len];
         self.inner.read_exact(&mut bytes)?;
-        let padding = (4 - (string_len % 4)) % 4;
-
         let mut pad = [0u8; 3];
 
-        self.inner.read_exact(&mut pad[..padding])?;
+        self.inner.read_exact(&mut pad[..padding(string_len)])?;
 
         String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }

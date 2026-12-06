@@ -105,6 +105,8 @@ hddm-rs sample_mc.hddm -o hddm_s.rs
 
 This generates Rust structs and convenience functions for opening and creating files. A child link is `Option<T>`. A repeated child, including one with a finite `maxOccurs` greater than one, is `Option<Vec<T>>`. For repeated children, `None` represents an absent list and `Some(vec![])` represents a present list with zero entries.
 
+Generated `string` and `anyURI` fields use `hddm::HddmString` to preserve the bytes stored by upstream bindings. Assign text with `"value".into()`, use `as_str()` for UTF-8 text, or use `as_bytes()` to access the stored bytes. Writers reject embedded NUL bytes because the C bindings would truncate the value.
+
 #### Using `build.rs`
 
 Rust allows for custom scripts to run at build time by defining a `build.rs` file. An example of such a crate is located in `demo/`. The basic idea is as follows:

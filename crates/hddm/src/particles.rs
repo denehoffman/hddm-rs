@@ -6,6 +6,8 @@ use crate::{ElementReader, HddmPrimitiveRead, HddmPrimitiveWrite, HddmResult, Hd
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Particle {
     UnknownParticle,
+    /// A wire code without a named variant.
+    UnknownCode(i32),
     Gamma,
     Positron,
     Electron,
@@ -268,7 +270,7 @@ impl From<i32> for Particle {
             195 => Self::DMinus,
             196 => Self::DstarMinus,
             197 => Self::Sigma_cPlusPlus,
-            _ => Particle::UnknownParticle,
+            _ => Self::UnknownCode(value),
         }
     }
 }
@@ -283,6 +285,7 @@ impl From<Particle> for i32 {
     fn from(value: Particle) -> Self {
         match value {
             Particle::UnknownParticle => 0,
+            Particle::UnknownCode(code) => code,
             Particle::Gamma => 1,
             Particle::Positron => 2,
             Particle::Electron => 3,

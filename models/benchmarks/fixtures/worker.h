@@ -7,6 +7,10 @@
 #define HDDM_CALL_(operation, class) operation##_##class##_HDDM
 #define HDDM_CALL(operation, class) HDDM_CALL_(operation, class)
 
+#ifndef HDDM_FIXTURE_RECORDS
+#define HDDM_FIXTURE_RECORDS 2
+#endif
+
 typedef HDDM_TYPE(HDDM_CLASS, HDDM) FixtureRecord;
 typedef HDDM_TYPE(HDDM_CLASS, iostream) FixtureStream;
 
@@ -19,7 +23,7 @@ static int write_fixture(char *path)
         return EXIT_FAILURE;
 
     int status = EXIT_SUCCESS;
-    for (int index = 0; index < 2; ++index) {
+    for (int index = 0; index < HDDM_FIXTURE_RECORDS; ++index) {
         if (HDDM_CALL(flush, HDDM_CLASS)(make_record(index), output) < 0) {
             status = EXIT_FAILURE;
             break;
@@ -64,6 +68,9 @@ static int copy_fixture(char *source, char *destination)
 
 int main(int argc, char **argv)
 {
+#ifdef HDDM_FIXTURE_SETUP
+    HDDM_FIXTURE_SETUP();
+#endif
     if (argc == 2)
         return write_fixture(argv[1]);
     if (argc == 3)

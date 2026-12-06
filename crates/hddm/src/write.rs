@@ -4,9 +4,15 @@ use bzip2::{Compression as BzCompression, write::BzEncoder};
 use flate2::{Compression as FlateCompression, write::ZlibEncoder};
 
 use crate::{
-    Compression, HddmError, HddmResult, K_BZ2_COMPRESSION, K_NO_COMPRESSION, K_Z_COMPRESSION,
-    xdr::XdrWriter,
+    Compression, HddmError, HddmResult, HddmString, K_BZ2_COMPRESSION, K_NO_COMPRESSION,
+    K_Z_COMPRESSION, xdr::XdrWriter,
 };
+
+fn wire_size(size: usize, kind: &str) -> HddmResult<i32> {
+    i32::try_from(size)
+        .map_err(|_| HddmError::FormatError(format!("HDDM {kind} too large: {size}")))
+}
+
 pub struct HddmWriter<W: Write> {
     xdr: XdrWriter<W>,
     scratch: Vec<Vec<u8>>,
@@ -52,6 +58,7 @@ impl<W: Write> HddmWriter<W> {
         Ok(self.xdr.write_bool(x)?)
     }
 
+    /// Write an HDDM string. Embedded NUL bytes are rejected for C interoperability.
     pub fn write_string(&mut self, s: &str) -> HddmResult<()> {
         Ok(self.xdr.write_string(s)?)
     }
@@ -70,7 +77,7 @@ impl<W: Write> HddmWriter<W> {
         self.scratch = scratch;
         let mut payload = xdr.into_inner();
         let result = result.and_then(|()| {
-            self.write_i32(payload.len() as i32)?;
+            self.write_i32(wire_size(payload.len(), "element")?)?;
             self.xdr.write_all(&payload)?;
             Ok(())
         });
@@ -87,7 +94,7 @@ impl<W: Write> HddmWriter<W> {
     pub fn write_optional_list<T: HddmWrite>(&mut self, items: Option<&[T]>) -> HddmResult<()> {
         self.write_element(|w| {
             if let Some(items) = items {
-                w.write_i32(items.len() as i32)?;
+                w.write_i32(wire_size(items.len(), "list count")?)?;
 
                 for item in items {
                     item.write_contents(w)?;
@@ -177,6 +184,12 @@ impl HddmPrimitiveWrite for String {
     }
 }
 
+impl HddmPrimitiveWrite for HddmString {
+    fn write_primitive<W: Write>(&self, w: &mut HddmWriter<W>) -> HddmResult<()> {
+        Ok(w.xdr.write_string_bytes(self.as_bytes())?)
+    }
+}
+
 pub struct HddmRecordWriter<W: Write> {
     raw: W,
     compression: Compression,
@@ -205,6 +218,17 @@ impl<W: Write> HddmRecordWriter<W> {
         self.record_writer.xdr.inner.clear();
         record.write_hddm(&mut self.record_writer)?;
         let bytes = &self.record_writer.xdr.inner;
+        // The upstream C reader adds the size word to the payload length in a signed int.
+        let frame_size = wire_size(bytes.len(), "record frame")?;
+        let valid_frame = bytes.first_chunk().is_some_and(|prefix| {
+            let payload_size = i32::from_be_bytes(*prefix);
+            payload_size > 0 && payload_size % 4 == 0 && payload_size == frame_size - 4
+        });
+        if !valid_frame {
+            return Err(HddmError::FormatError(
+                "invalid HDDM record frame".to_string(),
+            ));
+        }
         match self.compression {
             Compression::None => {
                 self.raw.write_all(bytes)?;
@@ -254,13 +278,8 @@ impl<W: Write> HddmRecordWriter<W> {
                 encoder.finish()?
             }
         };
-        if compressed.len() > i32::MAX as usize {
-            return Err(HddmError::FormatError(
-                "compressed HDDM block too large".to_string(),
-            ));
-        }
-        self.raw
-            .write_all(&(compressed.len() as i32).to_be_bytes())?;
+        let size = wire_size(compressed.len(), "compressed block")?;
+        self.raw.write_all(&size.to_be_bytes())?;
         self.raw.write_all(&compressed)?;
         self.buffer.clear();
         Ok(())

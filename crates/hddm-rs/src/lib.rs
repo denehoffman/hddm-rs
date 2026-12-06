@@ -240,7 +240,7 @@ fn rust_type(ty: &str) -> TokenStream {
         "float" => quote! { f32 },
         "double" => quote! { f64 },
         "boolean" => quote! { bool },
-        "string" | "anyURI" => quote! { ::std::string::String },
+        "string" | "anyURI" => quote! { ::hddm::HddmString },
         "Particle_t" => quote! { ::hddm::Particle },
         _ => unreachable!("attribute types are checked before generation"),
     }
@@ -278,7 +278,7 @@ mod tests {
         assert!(output.contains("pub foo_bar_3: ::std::option::Option<FooBar>"));
         assert!(output.contains("pub foo_bar_4: ::std::option::Option<FooBar_2>"));
         assert!(output.contains("pub gen_: i32"));
-        assert!(output.contains("pub type_: ::std::string::String"));
+        assert!(output.contains("pub type_: ::hddm::HddmString"));
         assert!(output.contains("pub struct Root_2"));
         assert!(output.contains("pub struct Vec_2"));
         assert!(output.contains("pub struct _1"));
