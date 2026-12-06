@@ -15,9 +15,7 @@ MODELS = {
     "sample_s": "s",
     "test1": "v",
 }
-# These templates format some attributes differently from hddm-c. The strict
-# single-fixture runs reproduce the C reader dropping branches from Rust output.
-C_HEADER_MODELS = {"sample_mc", "sample_s"}
+CPP_HEADER_MODELS = {"sample_mc", "sample_s"}
 
 
 def check_copy(command, source, copy, description, records, *, expected=None):
@@ -63,7 +61,7 @@ def check_cpp_exchange(directory, c, cpp, rust, rust_output):
                "simple1: Rust wrote, C++ decoded", CHECK_RECORDS)
 
 
-def check_model(source, build, tools, directory, model, model_class, *, use_c_header=False):
+def check_model(source, build, tools, directory, model, model_class):
     name = model.stem
     case = directory / name
     case.mkdir()
@@ -74,12 +72,11 @@ def check_model(source, build, tools, directory, model, model_class, *, use_c_he
     rewritten = case / "from-rust.hddm"
     run_build([c, original])
     check_copy([rust], original, rewritten, f"{name}: C wrote, Rust decoded", 2)
-    if use_c_header:
-        # Exercise the record payload in both directions while keeping the raw
-        # template's header compatibility available as a separate reproduction.
-        rust = build_rust_worker(tools, case, original, FIXTURES / "worker.rs")
-        check_copy([rust], original, rewritten, f"{name}: Rust decoded using the C header", 2)
     check_copy([c], rewritten, case / "c-read-back.hddm", f"{name}: Rust wrote, C decoded", 2)
+    if name in CPP_HEADER_MODELS:
+        cpp = build_cpp_worker(source, build, case, model, model_class, FIXTURES / "copy.cpp",
+                               optimization="-O0")
+        check_copy([cpp], rewritten, case / "cpp-read-back.hddm", f"{name}: Rust wrote, C++ decoded", 2)
 
 
 def check_schema_evolution(source, build, tools, directory):
@@ -124,7 +121,9 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="hddm-c-interop-") as scratch:
         directory = Path(scratch)
-        generators = ["hddm-c"] if args.fixture else ["hddm-c", "hddm-cpp"]
+        generators = ["hddm-c"]
+        if args.fixture is None or args.fixture in CPP_HEADER_MODELS:
+            generators.append("hddm-cpp")
         print(f"Building Rust bindings and upstream {' and '.join(generators)}", flush=True)
         build = build_reference_tools(source, directory, *generators)
         tools = build_rust_tools(directory)
@@ -143,8 +142,7 @@ def main():
         rust_output = check_exchange(directory, c, rust, "simple1-nested", CHECK_RECORDS, "write")
         check_cpp_exchange(directory, c, cpp, rust, rust_output)
         for name, model_class in MODELS.items():
-            check_model(source, build, tools, directory, MODEL.parent / f"{name}.hddm", model_class,
-                        use_c_header=name in C_HEADER_MODELS)
+            check_model(source, build, tools, directory, MODEL.parent / f"{name}.hddm", model_class)
         check_schema_evolution(source, build, tools, directory)
 
 

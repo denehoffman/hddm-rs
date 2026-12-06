@@ -1,7 +1,8 @@
-use std::io::BufRead;
+use std::io::{self, BufRead, Read};
 
 use quick_xml::{
-    Reader,
+    Reader, XmlVersion,
+    escape::minimal_escape,
     events::{BytesStart, Event},
 };
 
@@ -36,53 +37,69 @@ pub fn is_hddm_type(ty: &str) -> bool {
     )
 }
 
+/// Read an XML header and its optional line ending, leaving the binary records unread.
 pub fn read_header_streaming<R: BufRead>(reader: &mut R) -> HddmResult<(HddmModel, String)> {
-    let mut header = Vec::new();
-    let needle = b"</HDDM>";
+    let mut input = HeaderBytes {
+        reader,
+        bytes: Vec::new(),
+        unread: 0,
+    };
+    let (model, _) = read_header(&mut input)?;
 
-    loop {
-        let buf = reader.fill_buf()?;
-        if buf.is_empty() {
+    // Native files terminate the header line before the first XDR length word.
+    // Looking past that one line ending would mistake some length bytes for whitespace.
+    if input.fill_buf()?.starts_with(b"\r") {
+        input.consume(1);
+        if !input.fill_buf()?.starts_with(b"\n") {
             return Err(HddmError::FormatError(
-                "reached EOF before complete HDDM header".into(),
+                "invalid HDDM header line ending".into(),
             ));
         }
+    }
+    if input.fill_buf()?.starts_with(b"\n") {
+        input.consume(1);
+    }
 
-        if let Some(pos) = buf.windows(needle.len()).position(|w| w == needle) {
-            let end = pos + needle.len();
+    input.bytes.truncate(input.bytes.len() - input.unread);
+    Ok((model, String::from_utf8(input.bytes)?))
+}
 
-            // include closing tag
-            header.extend_from_slice(&buf[..end]);
-            reader.consume(end);
+// Keep the original XML text while letting the parser consume the caller's reader directly.
+struct HeaderBytes<R> {
+    reader: R,
+    bytes: Vec<u8>,
+    unread: usize,
+}
 
-            // consume trailing XML whitespace
-            loop {
-                let buf = reader.fill_buf()?;
-                if buf.is_empty() {
-                    break;
-                }
-                let n = buf.iter().take_while(|b| b.is_ascii_whitespace()).count();
-                if n == 0 {
-                    break;
-                }
-                header.extend_from_slice(&buf[..n]);
-                reader.consume(n);
-            }
-
-            let (model, _) = read_hddm_header_from_bytes(&header)?;
-            let model_text =
-                String::from_utf8(header).map_err(|e| HddmError::FormatError(e.to_string()))?;
-
-            return Ok((model, model_text));
-        } else {
-            header.extend_from_slice(buf);
-            let n = buf.len();
-            reader.consume(n);
-        }
+impl<R: BufRead> Read for HeaderBytes<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let len = self.fill_buf()?.read(out)?;
+        self.consume(len);
+        Ok(len)
     }
 }
+
+impl<R: BufRead> BufRead for HeaderBytes<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        let available = self.reader.fill_buf()?;
+        let chunk = &available[..available.len().min(8192)];
+        self.bytes.extend_from_slice(&chunk[self.unread..]);
+        self.unread = chunk.len();
+        Ok(chunk)
+    }
+
+    fn consume(&mut self, len: usize) {
+        self.reader.consume(len);
+        self.unread -= len;
+    }
+}
+
 pub fn read_hddm_header_from_bytes(bytes: &[u8]) -> HddmResult<(HddmModel, usize)> {
-    let mut xml = Reader::from_reader(bytes);
+    read_header(bytes)
+}
+
+fn read_header<R: BufRead>(reader: R) -> HddmResult<(HddmModel, usize)> {
+    let mut xml = Reader::from_reader(reader);
     xml.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
@@ -96,7 +113,12 @@ pub fn read_hddm_header_from_bytes(bytes: &[u8]) -> HddmResult<(HddmModel, usize
 
         match xml.read_event_into(&mut buf)? {
             Event::Start(e) => {
-                if e.name().as_ref() == "HDDM" {
+                if stack.is_empty() {
+                    if e.name().as_ref() != "HDDM" {
+                        return Err(HddmError::FormatError(
+                            "expected an HDDM root element".into(),
+                        ));
+                    }
                     class_name = get_attr(&e, "class")?;
                     version = get_attr(&e, "version")?;
                 }
@@ -163,6 +185,131 @@ pub fn read_hddm_header_from_bytes(bytes: &[u8]) -> HddmResult<(HddmModel, usize
     }
 }
 
+pub(crate) fn format_stream_header(template: &str) -> HddmResult<String> {
+    let mut xml = Reader::from_str(template);
+    xml.config_mut().trim_text(true);
+    let mut header = String::new();
+    let mut pending = String::new();
+    let mut depth = 0_usize;
+
+    loop {
+        let event = xml.read_event()?;
+        let is_empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                if depth == 0 {
+                    if !header.is_empty() || is_empty || tag.name().as_ref() != "HDDM" {
+                        return Err(HddmError::FormatError(
+                            "expected a single HDDM root element".into(),
+                        ));
+                    }
+                    if get_attr(&tag, "class")?.is_none_or(|name| name.trim().is_empty()) {
+                        return Err(HddmError::FormatError("missing HDDM class name".into()));
+                    }
+                }
+                if !pending.is_empty() {
+                    header.push_str(&pending);
+                    header.push_str(">\n");
+                    pending.clear();
+                }
+                format_opening_tag(&mut pending, tag, depth)?;
+                if is_empty {
+                    header.push_str(&pending);
+                    header.push_str(" />\n");
+                    pending.clear();
+                } else {
+                    depth += 1;
+                }
+            }
+            Event::End(tag) => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    HddmError::FormatError("unexpected closing tag in HDDM model".into())
+                })?;
+                if depth != 0 && !pending.is_empty() {
+                    header.push_str(&pending);
+                    header.push_str(" />\n");
+                    pending.clear();
+                    continue;
+                }
+                if !pending.is_empty() {
+                    header.push_str(&pending);
+                    header.push_str(">\n");
+                    pending.clear();
+                }
+                header.extend(std::iter::repeat_n(' ', depth * 2));
+                header.push_str("</");
+                header.push_str(tag.name().as_ref());
+                header.push_str(">\n");
+            }
+            Event::Decl(_) if header.is_empty() && pending.is_empty() => {}
+            Event::Comment(_) | Event::PI(_) => {}
+            Event::Text(text) if text.as_ref().is_empty() => {}
+            Event::Eof if depth == 0 && !header.is_empty() => return Ok(header),
+            Event::Eof => return Err(HddmError::FormatError("incomplete HDDM model".into())),
+            _ => {
+                return Err(HddmError::FormatError(
+                    "unexpected content in HDDM model".into(),
+                ));
+            }
+        }
+    }
+}
+
+fn format_opening_tag(out: &mut String, tag: BytesStart<'_>, depth: usize) -> HddmResult<()> {
+    let mut attrs = Vec::new();
+    for attr in tag.attributes() {
+        let attr = attr?;
+        attrs.push((
+            attr.key.into_inner(),
+            attr.normalized_value(XmlVersion::Implicit1_0)?,
+        ));
+    }
+
+    // The original readers compare the formatted tag. Sort metadata along with
+    // the attributes, while retaining the XDR field order supplied by the caller.
+    let wire_attrs: Vec<_> = attrs
+        .iter()
+        .filter(|(key, value)| is_wire_attribute(key, value))
+        .cloned()
+        .collect();
+    let mut wire_attrs = wire_attrs.into_iter();
+    attrs.sort_unstable_by_key(|(key, _)| *key);
+
+    out.extend(std::iter::repeat_n(' ', depth * 2));
+    out.push('<');
+    out.push_str(tag.name().as_ref());
+    for (key, value) in attrs {
+        let (key, value) = if is_wire_attribute(key, &value) {
+            wire_attrs
+                .next()
+                .expect("one entry for each data attribute")
+        } else {
+            (key, value)
+        };
+        out.push(' ');
+        out.push_str(key);
+        out.push_str("=\"");
+        let escaped = minimal_escape(value);
+        for ch in escaped.chars() {
+            match ch {
+                '"' => out.push_str("&quot;"),
+                '\n' => out.push_str("&#10;"),
+                '\t' => out.push_str("&#9;"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+    }
+    Ok(())
+}
+
+fn is_wire_attribute(key: &str, value: &str) -> bool {
+    !matches!(
+        key,
+        "minOccurs" | "maxOccurs" | "class" | "version" | "xmlns"
+    ) && is_hddm_type(value)
+}
+
 fn parse_element(e: BytesStart<'_>) -> HddmResult<ElementDef> {
     let name = e.name().as_ref().to_owned();
 
@@ -171,18 +318,27 @@ fn parse_element(e: BytesStart<'_>) -> HddmResult<ElementDef> {
     let mut attributes = Vec::new();
 
     for attr in e.attributes() {
-        let attr = attr.map_err(|err| HddmError::FormatError(err.to_string()))?;
-
+        let attr = attr?;
         let key = attr.key.into_inner();
         match key {
-            "minOccurs" => min_occurs = Some(attr.value.into_owned()),
-            "maxOccurs" => max_occurs = Some(attr.value.into_owned()),
-            "class" | "version" | "xmlns" => {}
-            _ if is_hddm_type(&attr.value) => attributes.push(AttributeDef {
-                name: key.to_owned(),
-                ty: attr.value.into_owned(),
-            }),
-            _ => {}
+            "minOccurs" => {
+                min_occurs = Some(attr.normalized_value(XmlVersion::Implicit1_0)?.into_owned())
+            }
+            "maxOccurs" => {
+                max_occurs = Some(attr.normalized_value(XmlVersion::Implicit1_0)?.into_owned())
+            }
+            _ => {
+                // Older native generators can leave entity characters in fixed metadata.
+                // Only recognized data attribute values participate in decoding records.
+                if let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                    && is_wire_attribute(key, &value)
+                {
+                    attributes.push(AttributeDef {
+                        name: key.to_owned(),
+                        ty: value.into_owned(),
+                    });
+                }
+            }
         }
     }
 
@@ -197,10 +353,12 @@ fn parse_element(e: BytesStart<'_>) -> HddmResult<ElementDef> {
 
 fn get_attr(e: &BytesStart<'_>, key: &str) -> HddmResult<Option<String>> {
     for attr in e.attributes() {
-        let attr = attr.map_err(|err| HddmError::FormatError(err.to_string()))?;
+        let attr = attr?;
 
         if attr.key.as_ref() == key {
-            return Ok(Some(attr.value.into_owned()));
+            return Ok(Some(
+                attr.normalized_value(XmlVersion::Implicit1_0)?.into_owned(),
+            ));
         }
     }
 
@@ -209,6 +367,8 @@ fn get_attr(e: &BytesStart<'_>, key: &str) -> HddmResult<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufReader, Cursor, Read};
+
     use super::*;
 
     const MODEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -253,5 +413,33 @@ mod tests {
         let (_model, offset) = read_hddm_header_from_bytes(&bytes).unwrap();
 
         assert_eq!(&bytes[offset + 1..], &payload);
+    }
+
+    #[test]
+    fn streaming_header_leaves_the_entire_binary_payload_unread() -> HddmResult<()> {
+        let header = "<HDDM class=\"x\"><!-- </HDDM> -->\n  <value x=\"int\"/>\n</HDDM>\r\n";
+        let payload = b"\n \t\0\x04\xff";
+        let bytes = [header.as_bytes(), payload].concat();
+
+        for capacity in [1, 2, 8, 8192] {
+            let mut input = BufReader::with_capacity(capacity, Cursor::new(&bytes));
+            let (model, original_header) = read_header_streaming(&mut input)?;
+            assert_eq!(model.root.children[0].name, "value");
+            assert_eq!(original_header, header);
+
+            let mut remainder = Vec::new();
+            input.read_to_end(&mut remainder)?;
+            assert_eq!(remainder, payload);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn reads_data_fields_in_headers_with_legacy_fixed_metadata() -> HddmResult<()> {
+        let header = b"<HDDM class=\"x\">\n  <value comment=\"a & b\" x=\"int\" />\n</HDDM>\n";
+        let (model, _) = read_header_streaming(&mut header.as_slice())?;
+        assert_eq!(model.root.children[0].attributes[0].name, "x");
+        Ok(())
     }
 }

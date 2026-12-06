@@ -62,6 +62,8 @@ See the [benchmark instructions](models/benchmarks/README.md) for build requirem
 
 `create` defaults to plain output, which is the format the original C reader accepts. Selecting `Compression::None` on a writer that is already uncompressed leaves the stream unchanged. Zlib and bzip2 are opt-in.
 
+For interchange with the original C and C++ readers, declare data attributes in name order within each HDDM element. Hand-written Rust types must declare their data fields in the order defined by the model.
+
 ```rust
 let mut file = hddm::HddmFile::create(
     "/tmp/example.hddm",

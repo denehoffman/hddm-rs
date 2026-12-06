@@ -92,14 +92,16 @@ def build_c_worker(source, build, directory, model=MODEL, model_class="a", worke
     return c
 
 
-def build_cpp_worker(source, build, directory):
-    run_build([build / "src" / "hddm-cpp", MODEL], cwd=directory)
+def build_cpp_worker(source, build, directory, model=MODEL, model_class="a", worker=BENCH / "worker.cpp",
+                     *, optimization="-O3"):
+    run_build([build / "src" / "hddm-cpp", model], cwd=directory)
     cxx = shlex.split(os.environ.get("CXX", "c++"))
     includes = ["-I", directory, "-I", source / "src"]
     cpp = directory / "cpp-worker"
-    run_build([*cxx, "-std=c++20", "-O3", "-DNDEBUG", *includes,
-               "-I", source / "xstream" / "include", BENCH / "worker.cpp",
-               directory / "hddm_a++.cpp", build / "xstream" / "src" / "libxstream.a",
+    run_build([*cxx, "-std=c++20", optimization, "-DNDEBUG", *includes,
+               f'-DHDDM_HEADER="hddm_{model_class}.hpp"', f"-DHDDM_NAMESPACE=hddm_{model_class}",
+               "-I", source / "xstream" / "include", worker,
+               directory / f"hddm_{model_class}++.cpp", build / "xstream" / "src" / "libxstream.a",
                "-pthread", "-lz", "-lbz2", "-o", cpp])
     return cpp
 

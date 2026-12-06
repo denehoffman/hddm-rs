@@ -33,7 +33,11 @@ pub use plan::{ChildPlan, ElementPlan, ModelPlan, build_model_plan};
 pub use read::{ElementReader, HddmPrimitiveRead, HddmRead, HddmReadPlanned, HddmReader};
 pub use write::{HddmPrimitiveWrite, HddmWrite, HddmWriter};
 
-use crate::{header::read_header_streaming, read::HddmRecordReader, write::HddmRecordWriter};
+use crate::{
+    header::{format_stream_header, read_header_streaming},
+    read::HddmRecordReader,
+    write::HddmRecordWriter,
+};
 
 const K_NO_COMPRESSION: i32 = 0x00;
 const K_Z_COMPRESSION: i32 = 0x10;
@@ -171,14 +175,15 @@ impl HddmFileWriter {
         mode: WriteMode,
         compression: Compression,
     ) -> HddmResult<Self> {
-        let file = match mode {
-            WriteMode::Create { .. } => File::create(path)?,
-            WriteMode::Append => File::options().append(true).open(path)?,
+        let raw = match mode {
+            WriteMode::Create { model } => {
+                let header = format_stream_header(&model)?;
+                let mut raw = BufWriter::new(File::create(path)?);
+                raw.write_all(header.as_bytes())?;
+                raw
+            }
+            WriteMode::Append => BufWriter::new(File::options().append(true).open(path)?),
         };
-        let mut raw = BufWriter::new(file);
-        if let WriteMode::Create { model: header } = mode {
-            raw.write_all(hddm_stream_header(&header).as_bytes())?;
-        }
         let mut records = HddmRecordWriter::new(raw);
         records.switch_compression(compression)?;
         Ok(Self { records })
@@ -208,16 +213,6 @@ impl HddmFileWriter {
     }
 }
 
-fn hddm_stream_header(model: &str) -> &str {
-    let trimmed = model.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("<?xml")
-        && let Some(end) = rest.find("?>")
-    {
-        return rest[end + 2..].trim_start();
-    }
-    model
-}
-
 impl Drop for HddmFileWriter {
     fn drop(&mut self) {
         self.flush().unwrap();
@@ -232,22 +227,40 @@ pub trait HddmSchema {
 
 #[cfg(test)]
 mod tests {
-    use super::hddm_stream_header;
+    use super::*;
 
     #[test]
-    fn stream_header_strips_xml_declaration() {
-        let model = r#"<?xml version="1.0" encoding="UTF-8"?>
-<HDDM class="s" version="1.0" xmlns="http://www.gluex.org/hddm">
-</HDDM>
-"#;
+    fn writer_formats_header_without_reordering_data_attributes() -> HddmResult<()> {
+        let template = "<?xml version='1.0'?><!-- comment --><HDDM version='1.0' class='x'>\
+            <record z='int' comment=\"a writer's note\" a='double' minOccurs='0'></record></HDDM><!-- end -->";
+        let file = tempfile::NamedTempFile::new()?;
+        HddmFile::create(file.path(), template)?.finish()?;
+        let header = std::fs::read_to_string(file.path())?;
 
-        assert!(hddm_stream_header(model).starts_with("<HDDM"));
+        assert_eq!(
+            header,
+            "<HDDM class=\"x\" version=\"1.0\">\n  <record z=\"int\" comment=\"a writer's note\" minOccurs=\"0\" a=\"double\" />\n</HDDM>\n"
+        );
+        Ok(())
     }
 
     #[test]
-    fn stream_header_preserves_legacy_header() {
-        let model = "<HDDM class=\"s\"></HDDM>\n";
-
-        assert_eq!(hddm_stream_header(model), model);
+    fn invalid_header_does_not_open_or_truncate_the_destination() -> HddmResult<()> {
+        let directory = tempfile::tempdir()?;
+        let missing = directory.path().join("missing.hddm");
+        let existing = directory.path().join("existing.hddm");
+        std::fs::write(&existing, "existing contents")?;
+        for bad_model in [
+            "<HDDM class='x'>",
+            "<notHDDM class='x'></notHDDM>",
+            "<HDDM class='x'></HDDM>trailing text",
+            "<HDDM class='x'></HDDM><HDDM class='y'></HDDM>",
+        ] {
+            assert!(HddmFile::create(&missing, bad_model).is_err());
+            assert!(HddmFile::create(&existing, bad_model).is_err());
+            assert!(!missing.exists());
+            assert_eq!(std::fs::read_to_string(&existing)?, "existing contents");
+        }
+        Ok(())
     }
 }
