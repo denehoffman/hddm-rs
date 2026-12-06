@@ -35,6 +35,6 @@ The CI check uses the same build dependencies as the benchmark. It reads each fi
 - `sample_mc`, `sample_s`, and `exam1x` cover GlueX event and geometry data, repeated tags, strings, and fixed header attributes. The original C++ reader also checks the Rust output for `sample_mc` and `sample_s`.
 - `test1` checks all eight wire types through C, Rust, and C++. The fixture covers signed integer extremes, floating-point bit patterns, an unrecognized particle code, raw string bytes, and XDR padding. It runs with the stock C limits and with larger configured limits for strings and records.
 - `bounded-lists` checks a finite repeated child and a C-written record whose required parent link is absent. Both C and C++ read back the Rust output.
-- The schema-evolution pair checks Rust's decoding against C when a populated optional branch is added or omitted. It includes a bounded list with a zero-count record, then checks that C reads the projected Rust output.
+- `evolution` checks branch addition, omission, reordering, and changes to attributes and occurrence bounds against C and C++. It covers their different handling of empty lists, legacy Rust attribute order, and both Rust read APIs.
 
 Use `--reference /path/to/HDDM` to check another upstream checkout. `--fixture NAME` checks a single case against its original template in both directions.

@@ -1,6 +1,5 @@
 pub(crate) mod error;
 pub mod header;
-pub(crate) mod model_match;
 pub(crate) mod particles;
 pub(crate) mod plan;
 pub(crate) mod read;
@@ -18,7 +17,7 @@ pub mod prelude {
 }
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fs::File,
     io::{BufReader, BufWriter, Write},
     path::Path,
@@ -28,9 +27,8 @@ pub use error::{HddmError, HddmResult};
 #[cfg(feature = "derive")]
 pub use hddm_derive::{HddmRead, HddmWrite};
 pub use header::HddmModel;
-pub use model_match::validate_models;
 pub use particles::Particle;
-pub use plan::{ChildPlan, ElementPlan, ModelPlan, build_model_plan};
+pub use plan::{ChildPlan, ElementPlan, ModelPlan, build_model_plan, validate_models};
 pub use read::{ElementReader, HddmPrimitiveRead, HddmRead, HddmReadPlanned, HddmReader};
 pub use string::HddmString;
 pub use write::{HddmPrimitiveWrite, HddmWrite, HddmWriter};
@@ -74,7 +72,7 @@ impl HddmFile {
 pub struct HddmFileReader {
     pub header: HddmModel,
     records: HddmRecordReader<BufReader<File>>,
-    plan_cache: HashMap<&'static str, ModelPlan>,
+    plan_cache: HashMap<usize, ModelPlan>,
 }
 impl HddmFileReader {
     pub fn open<P: AsRef<Path>>(path: P) -> HddmResult<Self> {
@@ -102,20 +100,16 @@ impl HddmFileReader {
     where
         T: HddmRead + HddmReadPlanned + HddmSchema,
     {
-        let model = T::model();
-        let plan = if &self.header == model {
-            None
-        } else {
-            Some(build_model_plan(&self.header, model)?)
-        };
+        let plan = Self::plan_for::<T>(&self.header, &mut self.plan_cache)?;
+        let records = &mut self.records;
         let mut done = false;
         Ok(std::iter::from_fn(move || {
             if done {
                 return None;
             }
 
-            let record = match self.records.next_record_payload() {
-                Ok(Some(payload)) => Self::decode_record::<T>(payload, plan.as_ref()),
+            let record = match records.next_record_payload() {
+                Ok(Some(payload)) => Self::decode_record::<T>(payload, plan),
                 Ok(None) => {
                     done = true;
                     return None;
@@ -131,21 +125,28 @@ impl HddmFileReader {
     where
         T: HddmRead + HddmReadPlanned + HddmSchema,
     {
+        let plan = Self::plan_for::<T>(&self.header, &mut self.plan_cache)?;
         let Some(payload) = self.records.next_record_payload()? else {
             return Ok(None);
         };
-        let model = T::model();
-        let plan = if &self.header == model {
-            None
-        } else {
-            let key = T::hddm_class();
-            if !self.plan_cache.contains_key(key) {
-                let plan = build_model_plan(&self.header, model)?;
-                self.plan_cache.insert(key, plan);
-            }
-            self.plan_cache.get(key)
-        };
         Self::decode_record(payload, plan).map(Some)
+    }
+
+    fn plan_for<'a, T: HddmSchema>(
+        input: &HddmModel,
+        plans: &'a mut HashMap<usize, ModelPlan>,
+    ) -> HddmResult<Option<&'a ModelPlan>> {
+        let target = T::model();
+        if input == target {
+            return Ok(None);
+        }
+
+        // Schemas are static. Multiple layouts can share the same HDDM class.
+        let plan = match plans.entry(std::ptr::from_ref(target).addr()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(build_model_plan(input, target)?),
+        };
+        Ok(Some(plan))
     }
 
     fn decode_record<T: HddmRead + HddmReadPlanned>(

@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <HDDM class="e" version="2.0" xmlns="http://www.gluex.org/hddm">
-  <event number="int">
-    <note minOccurs="0" text="string" />
+  <event z="long" number="int">
+    <marker value="int" />
+    <note text="string" />
+    <layout updated="long" />
+    <mode maxOccurs="2" value="int" />
+    <limit maxOccurs="3" value="int" />
+    <units system="imperial" value="int" />
     <measurement maxOccurs="2" value="double" />
   </event>
 </HDDM>

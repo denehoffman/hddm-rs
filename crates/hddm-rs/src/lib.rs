@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::bail;
-use hddm::header::{ElementDef, HddmModel, is_hddm_type};
+use hddm::header::{ElementDef, HddmModel, format_canonical_model, is_hddm_type};
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use indexmap::IndexMap;
 use proc_macro2::{Ident, TokenStream};
@@ -42,7 +42,7 @@ pub fn generate_rust(model: &HddmModel, model_text: &str) -> anyhow::Result<Stri
     let generated = structs.values().map(|elem| generate_struct(elem, &names));
 
     let hddm_class = model.class_name.as_deref().unwrap_or("");
-    let model_lit = raw_string_literal(model_text);
+    let model_lit = raw_string_literal(&format_canonical_model(model_text)?);
     let class_lit = proc_macro2::Literal::string(hddm_class);
     let root_ident = &names[model.root.name.as_str()];
 
@@ -162,7 +162,8 @@ fn validate_element(elem: &ElementDef) -> anyhow::Result<()> {
 
 fn same_struct_shape(a: &ElementDef, b: &ElementDef) -> bool {
     a.name == b.name
-        && a.attributes == b.attributes
+        && a.attributes.len() == b.attributes.len()
+        && a.attributes.iter().all(|attr| b.attributes.contains(attr))
         && a.children.len() == b.children.len()
         && a.children
             .iter()
@@ -172,9 +173,10 @@ fn same_struct_shape(a: &ElementDef, b: &ElementDef) -> bool {
 fn generate_struct(elem: &ElementDef, names: &IndexMap<&str, Ident>) -> TokenStream {
     let name = &names[elem.name.as_str()];
     let mut used = HashSet::new();
-    let attr_fields: Vec<_> = elem
-        .attributes
-        .iter()
+    let mut attributes: Vec<_> = elem.attributes.iter().collect();
+    attributes.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let attr_fields: Vec<_> = attributes
+        .into_iter()
         .map(|attr| {
             let field = allocate_ident(attr.name.to_snake_case(), "field", &mut used);
             let ty = rust_type(&attr.ty);
@@ -262,6 +264,15 @@ mod tests {
         )?;
         assert!(output.contains("pub event: ::std::option::Option<Event>"));
         assert!(output.contains("Option<::std::vec::Vec<Measurement>>"));
+        Ok(())
+    }
+
+    #[test]
+    fn generates_bindings_from_native_headers_with_unescaped_fixed_metadata() -> anyhow::Result<()>
+    {
+        let output = generate("<HDDM class=\"x\"><value comment=\"a & b\" x=\"int\" /></HDDM>")?;
+        assert!(output.contains("comment=\"a &amp; b\""));
+        assert!(output.contains("pub x: i32"));
         Ok(())
     }
 

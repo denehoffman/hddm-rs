@@ -506,7 +506,7 @@ impl HddmSchema for HddmAttrMismatch {
 }
 
 #[test]
-fn errors_on_attribute_mismatch() -> HddmResult<()> {
+fn skips_a_child_with_an_incompatible_attribute_layout() -> HddmResult<()> {
     let path = tempfile::NamedTempFile::new()?;
     let path = path.path();
 
@@ -522,10 +522,56 @@ fn errors_on_attribute_mismatch() -> HddmResult<()> {
     out.finish()?;
 
     let mut input = HddmFile::open(path)?;
-    let err = input.records::<Hddm>().err().expect("incompatible schema");
+    assert_eq!(input.read_record::<Hddm>()?, Some(Hddm { student: None }));
+    let mut input = HddmFile::open(path)?;
+    let records: HddmResult<Vec<_>> = input.records::<Hddm>()?.collect();
+    assert_eq!(records?, [Hddm { student: None }]);
 
-    assert!(format!("{err}").contains("attribute mismatch"));
+    Ok(())
+}
 
+#[test]
+fn uses_the_target_schema_for_each_single_record_read() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let mut output = HddmFile::create(path.path(), MODEL)?;
+    let events = generate_events();
+    for event in &events {
+        output.write_record(event)?;
+    }
+    output.finish()?;
+
+    let mut input = HddmFile::open(path.path())?;
+    let first = input.read_record::<HddmExtra>()?.unwrap().student.unwrap();
+    assert_eq!(first.name, "Dene");
+    assert_eq!(first.advisor, None);
+    assert_eq!(first.enrolled.len(), 1);
+    let second = input
+        .read_record::<HddmMissingOptional>()?
+        .unwrap()
+        .student
+        .unwrap();
+    assert_eq!(second.name, "Aditi");
+    assert_eq!(second.enrolled[0].courses.len(), 2);
+    assert!(input.read_record::<Hddm>()?.is_none());
+
+    Ok(())
+}
+
+#[test]
+fn checks_the_schema_before_reading_even_an_empty_stream() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let model = MODEL.replace("class=\"x\"", "class=\"y\"");
+    HddmFile::create(path.path(), model)?.finish()?;
+
+    let mut input = HddmFile::open(path.path())?;
+    assert!(matches!(
+        input.read_record::<Hddm>(),
+        Err(HddmError::FormatError(_))
+    ));
+    assert!(matches!(
+        input.records::<Hddm>(),
+        Err(HddmError::FormatError(_))
+    ));
     Ok(())
 }
 

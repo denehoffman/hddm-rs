@@ -21,6 +21,7 @@ pub struct ElementDef {
     pub min_occurs: Option<String>,
     pub max_occurs: Option<String>,
     pub attributes: Vec<AttributeDef>,
+    pub fixed_attributes: Vec<(String, String)>,
     pub children: Vec<ElementDef>,
 }
 
@@ -31,15 +32,6 @@ impl ElementDef {
             let max = max.trim();
             max == "unbounded" || max.parse::<i32>().is_ok_and(|max| max > 1)
         })
-    }
-
-    pub(crate) fn may_be_missing(&self) -> bool {
-        self.is_repeated()
-            || self
-                .min_occurs
-                .as_deref()
-                .and_then(|min| min.trim().parse::<u32>().ok())
-                == Some(0)
     }
 }
 
@@ -205,6 +197,15 @@ fn read_header<R: BufRead>(reader: R) -> HddmResult<(HddmModel, usize)> {
 }
 
 pub(crate) fn format_stream_header(template: &str) -> HddmResult<String> {
+    format_header(template, false)
+}
+
+/// Format a model in the upstream generators' attribute order.
+pub fn format_canonical_model(template: &str) -> HddmResult<String> {
+    format_header(template, true)
+}
+
+fn format_header(template: &str, canonical_order: bool) -> HddmResult<String> {
     let mut xml = Reader::from_str(template);
     xml.config_mut().trim_text(true);
     let mut header = String::new();
@@ -231,7 +232,7 @@ pub(crate) fn format_stream_header(template: &str) -> HddmResult<String> {
                     header.push_str(">\n");
                     pending.clear();
                 }
-                format_opening_tag(&mut pending, tag, depth)?;
+                format_opening_tag(&mut pending, tag, depth, canonical_order)?;
                 if is_empty {
                     header.push_str(&pending);
                     header.push_str(" />\n");
@@ -274,21 +275,29 @@ pub(crate) fn format_stream_header(template: &str) -> HddmResult<String> {
     }
 }
 
-fn format_opening_tag(out: &mut String, tag: BytesStart<'_>, depth: usize) -> HddmResult<()> {
+fn format_opening_tag(
+    out: &mut String,
+    tag: BytesStart<'_>,
+    depth: usize,
+    canonical_order: bool,
+) -> HddmResult<()> {
     let mut attrs = Vec::new();
     for attr in tag.attributes() {
         let attr = attr?;
-        attrs.push((
-            attr.key.into_inner(),
-            attr.normalized_value(XmlVersion::Implicit1_0)?,
-        ));
+        let value = match attr.normalized_value(XmlVersion::Implicit1_0) {
+            Ok(value) => value,
+            // The generator can take an existing native file as input.
+            Err(_) if canonical_order => attr.value,
+            Err(error) => return Err(error.into()),
+        };
+        attrs.push((attr.key.into_inner(), value));
     }
 
-    // The original readers compare the formatted tag. Sort metadata along with
-    // the attributes, while retaining the XDR field order supplied by the caller.
+    // Hand-written encoders supply their own field order. Generated models use the
+    // upstream order for both the tag and its XDR fields.
     let wire_attrs: Vec<_> = attrs
         .iter()
-        .filter(|(key, value)| is_wire_attribute(key, value))
+        .filter(|(key, value)| !canonical_order && is_wire_attribute(key, value))
         .cloned()
         .collect();
     let mut wire_attrs = wire_attrs.into_iter();
@@ -298,7 +307,7 @@ fn format_opening_tag(out: &mut String, tag: BytesStart<'_>, depth: usize) -> Hd
     out.push('<');
     out.push_str(tag.name().as_ref());
     for (key, value) in attrs {
-        let (key, value) = if is_wire_attribute(key, &value) {
+        let (key, value) = if !canonical_order && is_wire_attribute(key, &value) {
             wire_attrs
                 .next()
                 .expect("one entry for each data attribute")
@@ -335,6 +344,7 @@ fn parse_element(e: BytesStart<'_>) -> HddmResult<ElementDef> {
     let mut min_occurs = None;
     let mut max_occurs = None;
     let mut attributes = Vec::new();
+    let mut fixed_attributes = Vec::new();
 
     for attr in e.attributes() {
         let attr = attr?;
@@ -348,24 +358,28 @@ fn parse_element(e: BytesStart<'_>) -> HddmResult<ElementDef> {
             }
             _ => {
                 // Older native generators can leave entity characters in fixed metadata.
-                // Only recognized data attribute values participate in decoding records.
-                if let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
-                    && is_wire_attribute(key, &value)
-                {
+                let value = attr
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .unwrap_or_else(|_| attr.value.clone());
+                if is_wire_attribute(key, &value) {
                     attributes.push(AttributeDef {
                         name: key.to_owned(),
                         ty: value.into_owned(),
                     });
+                } else {
+                    fixed_attributes.push((key.to_owned(), value.into_owned()));
                 }
             }
         }
     }
 
+    fixed_attributes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(ElementDef {
         name,
         min_occurs,
         max_occurs,
         attributes,
+        fixed_attributes,
         children: Vec::new(),
     })
 }

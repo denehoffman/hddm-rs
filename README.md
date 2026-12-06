@@ -62,7 +62,7 @@ See the [benchmark instructions](models/benchmarks/README.md) for build requirem
 
 `create` defaults to plain output, which is the format the original C reader accepts. Selecting `Compression::None` on a writer that is already uncompressed leaves the stream unchanged. Zlib and bzip2 are opt-in.
 
-For interchange with the original C and C++ readers, declare data attributes in name order within each HDDM element. Hand-written Rust types must declare their data fields in the order defined by the model.
+Generated bindings use the original C and C++ attribute order. For hand-written bindings, put data attributes in name order in the model and declare the Rust fields in that same order for C and C++ interchange.
 
 ```rust
 let mut file = hddm::HddmFile::create(
@@ -82,6 +82,8 @@ while let Some(event) = file.read_record::<MyType>()? {
     println!("{event:?}");
 }
 ```
+
+When reading another version of the same HDDM class, generated bindings match child elements by name. Missing children and branches with incompatible attributes or occurrence bounds are returned as absent. Older Rust files can be read in the attribute order recorded in their headers.
 
 ### Derive Macros
 
