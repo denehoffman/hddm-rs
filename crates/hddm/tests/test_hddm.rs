@@ -70,6 +70,24 @@ impl HddmSchema for Hddm {
     }
 }
 
+macro_rules! use_test_model {
+    ($record:ty) => {
+        impl HddmSchema for $record {
+            fn model_text() -> &'static str {
+                Hddm::model_text()
+            }
+
+            fn hddm_class() -> &'static str {
+                Hddm::hddm_class()
+            }
+
+            fn model() -> &'static hddm::HddmModel {
+                Hddm::model()
+            }
+        }
+    };
+}
+
 pub fn generate_events() -> Vec<Hddm> {
     vec![
         Hddm {
@@ -133,6 +151,92 @@ fn test_roundtrip() -> HddmResult<()> {
     assert_eq!(remaining.next().transpose()?.as_ref(), Some(&events[1]));
     assert!(remaining.next().is_none());
     assert!(remaining.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn writer_rejects_a_record_from_another_layout_in_the_same_class() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let mut output = HddmFile::create(path.path(), MODEL)?;
+    let record = Hddm { student: None };
+    output.write_record(&record)?;
+    assert!(matches!(
+        output.write_record(&HddmExtra { student: None }),
+        Err(HddmError::FormatError(_))
+    ));
+    output.write_record(&record)?;
+    output.finish()?;
+
+    let mut input = HddmFile::open(path.path())?;
+    let decoded: HddmResult<Vec<_>> = input.records::<Hddm>()?.collect();
+    assert_eq!(decoded?, [Hddm { student: None }, record]);
+    Ok(())
+}
+
+#[test]
+fn writer_checks_attribute_order_against_the_header() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let model = MODEL.replace(
+        "semester=\"int\" year=\"int\"",
+        "year=\"int\" semester=\"int\"",
+    );
+    let mut output = HddmFile::create(path.path(), model)?;
+    assert!(matches!(
+        output.write_record(&generate_events()[0]),
+        Err(HddmError::FormatError(_))
+    ));
+    output.finish()?;
+    assert!(
+        HddmFile::open(path.path())?
+            .read_record::<Hddm>()?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn append_writer_checks_the_existing_header_before_writing_records() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let record = Hddm { student: None };
+    let mut output = HddmFile::create(path.path(), MODEL)?;
+    output.write_record(&record)?;
+    output.finish()?;
+    let before = fs::read(path.path())?;
+
+    let mut output = HddmFile::append(path.path())?;
+    assert!(matches!(
+        output.write_record(&HddmExtra { student: None }),
+        Err(HddmError::FormatError(_))
+    ));
+    output.flush()?;
+    assert_eq!(fs::read(path.path())?, before);
+    output.write_record(&record)?;
+    output.finish()?;
+
+    let mut input = HddmFile::open(path.path())?;
+    let records: HddmResult<Vec<_>> = input.records::<Hddm>()?.collect();
+    assert_eq!(records?, [Hddm { student: None }, record]);
+    Ok(())
+}
+
+#[test]
+fn cpp_string_mode_preserves_embedded_nuls_in_nested_fields() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let mut output = HddmFile::create(path.path(), MODEL)?;
+    let mut record = generate_events().remove(0);
+    record.student.as_mut().unwrap().enrolled[0].courses[0].title = "a\0b".into();
+    assert!(matches!(
+        output.write_record(&record),
+        Err(HddmError::IoError(error)) if error.kind() == ErrorKind::InvalidInput
+    ));
+
+    let mut output = output.with_cpp_strings();
+    output.write_record(&record)?;
+    output.finish()?;
+
+    let mut input = HddmFile::open(path.path())?;
+    assert_eq!(input.read_record::<Hddm>()?, Some(record));
+    assert!(input.read_record::<Hddm>()?.is_none());
     Ok(())
 }
 
@@ -602,6 +706,7 @@ fn nested_read_cannot_consume_a_sibling() -> HddmResult<()> {
 #[test]
 fn failed_write_does_not_emit_a_record_or_poison_reused_buffers() -> HddmResult<()> {
     struct Incomplete;
+    use_test_model!(Incomplete);
 
     impl HddmWrite for Incomplete {
         fn write_contents<W: std::io::Write>(&self, writer: &mut HddmWriter<W>) -> HddmResult<()> {
@@ -696,6 +801,7 @@ fn rejects_an_oversized_list_before_encoding_items() {
 #[test]
 fn rejects_invalid_record_frames_before_emitting_bytes() -> HddmResult<()> {
     struct RawFrame(&'static [i32]);
+    use_test_model!(RawFrame);
 
     impl HddmWrite for RawFrame {
         fn write_contents<W: Write>(&self, _: &mut HddmWriter<W>) -> HddmResult<()> {
@@ -719,6 +825,8 @@ fn rejects_invalid_record_frames_before_emitting_bytes() -> HddmResult<()> {
         RawFrame(&[8, 0]),
         RawFrame(&[4, 0, 0]),
         RawFrame(&[-4, 0]),
+        RawFrame(&[4, 32]),
+        RawFrame(&[8, 4, 1]),
     ] {
         assert!(matches!(
             output.write_record(&frame),

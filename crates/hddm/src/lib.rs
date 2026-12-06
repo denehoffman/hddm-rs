@@ -17,7 +17,7 @@ pub mod prelude {
 }
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs::File,
     io::{BufReader, BufWriter, Write},
     path::Path,
@@ -34,9 +34,9 @@ pub use string::HddmString;
 pub use write::{HddmPrimitiveWrite, HddmWrite, HddmWriter};
 
 use crate::{
-    header::{format_stream_header, read_header_streaming},
+    header::{format_stream_header, read_hddm_header_from_bytes, read_header_streaming},
     read::HddmRecordReader,
-    write::HddmRecordWriter,
+    write::{ElementLayout, HddmRecordWriter},
 };
 
 const K_NO_COMPRESSION: i32 = 0x00;
@@ -166,6 +166,9 @@ impl HddmFileReader {
 
 pub struct HddmFileWriter {
     records: HddmRecordWriter<BufWriter<File>>,
+    schema: HddmModel,
+    layout: ElementLayout,
+    accepted_models: HashSet<usize>,
 }
 pub enum WriteMode {
     Create { model: String },
@@ -178,22 +181,64 @@ impl HddmFileWriter {
         mode: WriteMode,
         compression: Compression,
     ) -> HddmResult<Self> {
-        let raw = match mode {
+        let (raw, schema, layout) = match mode {
             WriteMode::Create { model } => {
                 let header = format_stream_header(&model)?;
+                let (schema, _) = read_hddm_header_from_bytes(model.as_bytes())?;
+                let layout = Self::record_layout(&schema)?;
                 let mut raw = BufWriter::new(File::create(path)?);
                 raw.write_all(header.as_bytes())?;
-                raw
+                (raw, schema, layout)
             }
-            WriteMode::Append => BufWriter::new(File::options().append(true).open(path)?),
+            WriteMode::Append => {
+                let file = File::options().read(true).append(true).open(path)?;
+                let (schema, _) = read_header_streaming(&mut BufReader::new(&file))?;
+                let layout = Self::record_layout(&schema)?;
+                (BufWriter::new(file), schema, layout)
+            }
         };
         let mut records = HddmRecordWriter::new(raw);
         records.switch_compression(compression)?;
-        Ok(Self { records })
+        Ok(Self {
+            records,
+            schema,
+            layout,
+            accepted_models: HashSet::new(),
+        })
     }
 
-    pub fn write_record<T: HddmWrite>(&mut self, record: &T) -> HddmResult<()> {
-        self.records.write_record(record)
+    fn record_layout(schema: &HddmModel) -> HddmResult<ElementLayout> {
+        if schema.root.is_repeated() {
+            return Err(HddmError::FormatError(
+                "the HDDM root must occur once per record".into(),
+            ));
+        }
+        Ok(ElementLayout::new(&schema.root))
+    }
+
+    /// Write a record whose schema matches the output header.
+    ///
+    /// Schema and encoding errors leave the writer ready for another record.
+    /// An I/O error prevents further writing on this writer.
+    pub fn write_record<T: HddmWrite + HddmSchema>(&mut self, record: &T) -> HddmResult<()> {
+        let model = T::model();
+        let key = std::ptr::from_ref(model).addr();
+        if !self.accepted_models.contains(&key) {
+            if *model != self.schema {
+                return Err(HddmError::FormatError(
+                    "record schema does not match the HDDM output header".into(),
+                ));
+            }
+            self.accepted_models.insert(key);
+        }
+        self.records.write_record(record, &self.layout)
+    }
+
+    /// Allow embedded NUL bytes in HDDM strings and URIs for C++ readers.
+    /// The original C bindings truncate such values at the first NUL.
+    pub fn with_cpp_strings(mut self) -> Self {
+        self.records.allow_cpp_strings();
+        self
     }
 
     /// Changes compression for subsequent records. Re-selecting the current mode has no effect.
@@ -211,17 +256,13 @@ impl HddmFileWriter {
         self.records.flush()
     }
 
+    /// Flush buffered bytes and report any output error.
     pub fn finish(&mut self) -> HddmResult<()> {
         self.records.flush()
     }
 }
 
-impl Drop for HddmFileWriter {
-    fn drop(&mut self) {
-        self.flush().unwrap();
-    }
-}
-
+/// The schema and wire order implemented by a root record type.
 pub trait HddmSchema {
     fn model() -> &'static HddmModel;
     fn model_text() -> &'static str;
@@ -264,6 +305,21 @@ mod tests {
             assert!(!missing.exists());
             assert_eq!(std::fs::read_to_string(&existing)?, "existing contents");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn finish_reports_write_failure_without_panicking_on_drop() -> HddmResult<()> {
+        let path = tempfile::NamedTempFile::new()?;
+        let mut writer = HddmFile::create(path.path(), "<HDDM class='x'></HDDM>")?;
+        writer.records = HddmRecordWriter::new(BufWriter::new(File::open(path.path())?));
+        writer.set_compression(Compression::Zlib)?;
+        assert!(matches!(writer.finish(), Err(HddmError::IoError(_))));
+        assert!(matches!(
+            writer.set_compression(Compression::None),
+            Err(HddmError::IoError(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+        drop(writer);
         Ok(())
     }
 }

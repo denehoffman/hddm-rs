@@ -7,10 +7,14 @@ pub(crate) fn padding(len: usize) -> usize {
 
 pub(crate) struct XdrWriter<W: Write> {
     pub(crate) inner: W,
+    pub(crate) allow_embedded_nul: bool,
 }
 impl<W: Write> XdrWriter<W> {
     pub(crate) fn new(writer: W) -> Self {
-        Self { inner: writer }
+        Self {
+            inner: writer,
+            allow_embedded_nul: false,
+        }
     }
 
     pub(crate) fn write_string(&mut self, value: &str) -> io::Result<()> {
@@ -20,7 +24,7 @@ impl<W: Write> XdrWriter<W> {
     pub(crate) fn write_string_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         let len = u32::try_from(bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "HDDM string too large"))?;
-        if bytes.contains(&0) {
+        if !self.allow_embedded_nul && bytes.contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "HDDM string contains an embedded NUL byte",

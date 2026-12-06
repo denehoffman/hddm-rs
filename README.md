@@ -62,7 +62,7 @@ See the [benchmark instructions](models/benchmarks/README.md) for build requirem
 
 `create` defaults to plain output, which is the format the original C reader accepts. Selecting `Compression::None` on a writer that is already uncompressed leaves the stream unchanged. Zlib and bzip2 are opt-in.
 
-Generated bindings use the original C and C++ attribute order. For hand-written bindings, put data attributes in name order in the model and declare the Rust fields in that same order for C and C++ interchange.
+The writer checks the record's `HddmSchema` against the output header and validates the encoded layout before writing the record. Generated root types implement `HddmSchema` and use the original C and C++ attribute order. For hand-written root types, implement `HddmSchema` for the declared model. Put data attributes in name order in the model and declare the Rust fields in that same order for C and C++ interchange.
 
 ```rust
 let mut file = hddm::HddmFile::create(
@@ -107,7 +107,7 @@ hddm-rs sample_mc.hddm -o hddm_s.rs
 
 This generates Rust structs and convenience functions for opening and creating files. A child link is `Option<T>`. A repeated child, including one with a finite `maxOccurs` greater than one, is `Option<Vec<T>>`. For repeated children, `None` represents an absent list and `Some(vec![])` represents a present list with zero entries.
 
-Generated `string` and `anyURI` fields use `hddm::HddmString` to preserve the bytes stored by upstream bindings. Assign text with `"value".into()`, use `as_str()` for UTF-8 text, or use `as_bytes()` to access the stored bytes. Writers reject embedded NUL bytes because the C bindings would truncate the value.
+Generated `string` and `anyURI` fields use `hddm::HddmString` to preserve the bytes stored by upstream bindings. Assign text with `"value".into()`, use `as_str()` for UTF-8 text, or use `as_bytes()` to access the stored bytes. Use `with_cpp_strings()` to write embedded NUL bytes for C++ readers. The default writer rejects embedded NULs because the C bindings truncate at the first NUL.
 
 #### Using `build.rs`
 

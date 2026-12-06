@@ -84,6 +84,7 @@ def check_model(source, build, tools, directory, model, model_class):
             sized_case = case / limits
             sized_case.mkdir()
             check_model_exchange(sized_case, f"{name}-{limits}", c_command, rust, cpp, 4)
+        check_cpp_strings(case / "stock", rust, cpp)
     else:
         check_model_exchange(case, name, [c], rust, cpp, 2)
 
@@ -103,6 +104,25 @@ def check_model_exchange(directory, name, c_command, rust, cpp, records):
 
 def check_bounded_lists(source, build, tools, directory):
     check_model(source, build, tools, directory, FIXTURES / "bounded-lists.hddm", "b")
+
+
+def check_cpp_strings(directory, rust, cpp):
+    source = directory / "with-embedded-nuls.hddm"
+    data = (directory / "from-c.hddm").read_bytes()
+    for before, after in ((b"\xffb", b"\xff\0"), (b"urn:xy", b"urn:\0y")):
+        field = pack(">I", len(before))
+        if data.count(field + before) != 1:
+            raise RuntimeError("test1: could not locate the C fixture string for embedding a NUL")
+        data = data.replace(field + before, field + after)
+    source.write_bytes(data)
+
+    rust_writer = [rust, "--cpp-strings"]
+    rust_output = directory / "with-embedded-nuls-rust.hddm"
+    cpp_output = directory / "with-embedded-nuls-cpp.hddm"
+    check_copy(rust_writer, source, rust_output, "test1: Rust wrote embedded NULs", 4)
+    check_copy([cpp], rust_output, cpp_output, "test1: C++ decoded Rust strings with embedded NULs", 4)
+    check_copy(rust_writer, cpp_output, directory / "embedded-nuls-read-back.hddm",
+               "test1: Rust decoded C++ strings with embedded NULs", 4)
 
 
 def check_schema_evolution(source, build, tools, directory):

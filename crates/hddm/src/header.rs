@@ -2,7 +2,6 @@ use std::io::{self, BufRead, Read};
 
 use quick_xml::{
     Reader, XmlVersion,
-    escape::minimal_escape,
     events::{BytesStart, Event},
 };
 
@@ -317,9 +316,12 @@ fn format_opening_tag(
         out.push(' ');
         out.push_str(key);
         out.push_str("=\"");
-        let escaped = minimal_escape(value);
-        for ch in escaped.chars() {
+        for ch in value.chars() {
             match ch {
+                // Native generators write fixed ampersands literally. Keep the
+                // generated MODEL constant escaped as XML for reuse as a template.
+                '&' if canonical_order || is_reserved_attribute(key) => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
                 '"' => out.push_str("&quot;"),
                 '\n' => out.push_str("&#10;"),
                 '\t' => out.push_str("&#9;"),
@@ -332,10 +334,14 @@ fn format_opening_tag(
 }
 
 fn is_wire_attribute(key: &str, value: &str) -> bool {
-    !matches!(
+    !is_reserved_attribute(key) && is_hddm_type(value)
+}
+
+fn is_reserved_attribute(key: &str) -> bool {
+    matches!(
         key,
         "minOccurs" | "maxOccurs" | "class" | "version" | "xmlns"
-    ) && is_hddm_type(value)
+    )
 }
 
 fn parse_element(e: BytesStart<'_>) -> HddmResult<ElementDef> {

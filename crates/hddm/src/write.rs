@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{self, Write};
 
 use bzip2::{Compression as BzCompression, write::BzEncoder};
 use flate2::{Compression as FlateCompression, write::ZlibEncoder};
@@ -7,6 +7,9 @@ use crate::{
     Compression, HddmError, HddmResult, HddmString, K_BZ2_COMPRESSION, K_NO_COMPRESSION,
     K_Z_COMPRESSION, xdr::XdrWriter,
 };
+
+mod layout;
+pub(crate) use layout::ElementLayout;
 
 fn wire_size(size: usize, kind: &str) -> HddmResult<i32> {
     i32::try_from(size)
@@ -58,7 +61,7 @@ impl<W: Write> HddmWriter<W> {
         Ok(self.xdr.write_bool(x)?)
     }
 
-    /// Write an HDDM string. Embedded NUL bytes are rejected for C interoperability.
+    /// Write an HDDM string. Embedded NUL bytes require C++ string mode.
     pub fn write_string(&mut self, s: &str) -> HddmResult<()> {
         Ok(self.xdr.write_string(s)?)
     }
@@ -68,8 +71,10 @@ impl<W: Write> HddmWriter<W> {
         F: FnOnce(&mut HddmWriter<Vec<u8>>) -> HddmResult<()>,
     {
         // Pass the remaining buffers down so each active element gets its own allocation.
+        let mut xdr = XdrWriter::new(self.scratch.pop().unwrap_or_default());
+        xdr.allow_embedded_nul = self.xdr.allow_embedded_nul;
         let mut payload_writer = HddmWriter {
-            xdr: XdrWriter::new(self.scratch.pop().unwrap_or_default()),
+            xdr,
             scratch: std::mem::take(&mut self.scratch),
         };
         let result = f(&mut payload_writer);
@@ -193,7 +198,7 @@ impl HddmPrimitiveWrite for HddmString {
 pub struct HddmRecordWriter<W: Write> {
     raw: W,
     compression: Compression,
-    buffer: Vec<u8>,
+    failed: bool,
     record_writer: HddmWriter<Vec<u8>>,
 }
 impl<W: Write> HddmRecordWriter<W> {
@@ -201,20 +206,29 @@ impl<W: Write> HddmRecordWriter<W> {
         Self {
             raw,
             compression: Compression::None,
-            buffer: Vec::new(),
+            failed: false,
             record_writer: HddmWriter::new(Vec::new()),
         }
     }
+    pub(crate) fn allow_cpp_strings(&mut self) {
+        self.record_writer.xdr.allow_embedded_nul = true;
+    }
+
     pub fn switch_compression(&mut self, compression: Compression) -> HddmResult<()> {
+        self.check_writable()?;
         if compression == self.compression {
             return Ok(());
         }
-        self.flush_block()?;
         self.write_status_token(compression)?;
         self.compression = compression;
         Ok(())
     }
-    pub fn write_record<T: HddmWrite>(&mut self, record: &T) -> HddmResult<()> {
+    pub fn write_record<T: HddmWrite>(
+        &mut self,
+        record: &T,
+        layout: &ElementLayout,
+    ) -> HddmResult<()> {
+        self.check_writable()?;
         self.record_writer.xdr.inner.clear();
         record.write_hddm(&mut self.record_writer)?;
         let bytes = &self.record_writer.xdr.inner;
@@ -229,21 +243,17 @@ impl<W: Write> HddmRecordWriter<W> {
                 "invalid HDDM record frame".to_string(),
             ));
         }
-        match self.compression {
-            Compression::None => {
-                self.raw.write_all(bytes)?;
-            }
-            Compression::Zlib | Compression::Bzip2 => {
-                self.buffer.extend_from_slice(bytes);
-                self.flush_block()?;
-            }
-        }
-        Ok(())
+        layout.validate(&bytes[4..], self.record_writer.xdr.allow_embedded_nul)?;
+        let result = match self.compression {
+            Compression::None => self.raw.write_all(bytes),
+            compression => self.raw.write_all(&compress_record(bytes, compression)?),
+        };
+        self.check_io(result)
     }
     pub fn flush(&mut self) -> HddmResult<()> {
-        self.flush_block()?;
-        self.raw.flush()?;
-        Ok(())
+        self.check_writable()?;
+        let result = self.raw.flush();
+        self.check_io(result)
     }
     fn write_status_token(&mut self, compression: Compression) -> HddmResult<()> {
         let status_bits: i32 = match compression {
@@ -251,37 +261,45 @@ impl<W: Write> HddmRecordWriter<W> {
             Compression::Zlib => K_Z_COMPRESSION,
             Compression::Bzip2 => K_BZ2_COMPRESSION,
         };
-        self.raw.write_all(&1i32.to_be_bytes())?;
-        self.raw.write_all(&8i32.to_be_bytes())?;
-        self.raw.write_all(&0i32.to_be_bytes())?;
-        self.raw.write_all(&status_bits.to_be_bytes())?;
-        Ok(())
+        let mut token = [0; 16];
+        token[3] = 1;
+        token[7] = 8;
+        token[12..].copy_from_slice(&status_bits.to_be_bytes());
+        let result = self.raw.write_all(&token);
+        self.check_io(result)
     }
-    fn flush_block(&mut self) -> HddmResult<()> {
-        if self.buffer.is_empty() {
-            return Ok(());
+
+    fn check_writable(&self) -> HddmResult<()> {
+        if self.failed {
+            return Err(
+                io::Error::new(io::ErrorKind::BrokenPipe, "HDDM output previously failed").into(),
+            );
         }
-        let compressed = match self.compression {
-            Compression::None => {
-                self.raw.write_all(&self.buffer)?;
-                self.buffer.clear();
-                return Ok(());
-            }
-            Compression::Zlib => {
-                let mut encoder = ZlibEncoder::new(Vec::new(), FlateCompression::default());
-                encoder.write_all(&self.buffer)?;
-                encoder.finish()?
-            }
-            Compression::Bzip2 => {
-                let mut encoder = BzEncoder::new(Vec::new(), BzCompression::new(9));
-                encoder.write_all(&self.buffer)?;
-                encoder.finish()?
-            }
-        };
-        let size = wire_size(compressed.len(), "compressed block")?;
-        self.raw.write_all(&size.to_be_bytes())?;
-        self.raw.write_all(&compressed)?;
-        self.buffer.clear();
         Ok(())
     }
+
+    fn check_io(&mut self, result: io::Result<()>) -> HddmResult<()> {
+        self.failed = result.is_err();
+        Ok(result?)
+    }
+}
+
+fn compress_record(bytes: &[u8], compression: Compression) -> HddmResult<Vec<u8>> {
+    let prefix = vec![0; 4];
+    let mut block = match compression {
+        Compression::Zlib => {
+            let mut encoder = ZlibEncoder::new(prefix, FlateCompression::default());
+            encoder.write_all(bytes)?;
+            encoder.finish()?
+        }
+        Compression::Bzip2 => {
+            let mut encoder = BzEncoder::new(prefix, BzCompression::new(9));
+            encoder.write_all(bytes)?;
+            encoder.finish()?
+        }
+        Compression::None => unreachable!(),
+    };
+    let size = wire_size(block.len() - 4, "compressed block")?;
+    block[..4].copy_from_slice(&size.to_be_bytes());
+    Ok(block)
 }

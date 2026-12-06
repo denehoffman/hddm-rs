@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <HDDM class="e" version="2.0" xmlns="http://www.gluex.org/hddm">
   <event z="long" number="int">
-    <marker value="int" />
+    <marker label="left &amp; right" value="int" />
     <note text="string" />
     <layout updated="long" />
     <mode maxOccurs="2" value="int" />

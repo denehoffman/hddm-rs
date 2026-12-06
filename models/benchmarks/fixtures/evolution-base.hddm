@@ -6,6 +6,6 @@
     <mode value="int" />
     <limit maxOccurs="2" value="int" />
     <units system="metric" value="int" />
-    <marker value="int" />
+    <marker label="left &amp; right" value="int" />
   </event>
 </HDDM>
