@@ -65,6 +65,18 @@ pub fn generate_rust(model: &HddmModel, model_text: &str) -> anyhow::Result<Stri
             ::hddm::HddmFile::create(path, MODEL)
         }
         #[allow(dead_code)]
+        pub fn from_reader<R: ::std::io::Read>(source: R) -> ::hddm::HddmResult<::hddm::HddmStreamReader<::std::io::BufReader<R>>> {
+            ::hddm::HddmStreamReader::from_reader(source)
+        }
+        #[allow(dead_code)]
+        pub fn from_bufread<R: ::std::io::BufRead>(source: R) -> ::hddm::HddmResult<::hddm::HddmStreamReader<R>> {
+            ::hddm::HddmStreamReader::from_bufread(source)
+        }
+        #[allow(dead_code)]
+        pub fn from_writer<W: ::std::io::Write>(sink: W) -> ::hddm::HddmResult<::hddm::HddmStreamWriter<W>> {
+            ::hddm::HddmStreamWriter::from_writer(sink, MODEL)
+        }
+        #[allow(dead_code)]
         pub fn append<P: AsRef<std::path::Path>>(path: P) -> ::hddm::HddmResult<::hddm::HddmFileWriter> {
             ::hddm::HddmFile::append_for::<Root>(path)
         }

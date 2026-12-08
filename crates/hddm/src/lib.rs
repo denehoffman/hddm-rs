@@ -12,15 +12,15 @@ pub mod prelude {
     pub use crate::{
         ChildPlan, Compression, ElementPlan, ElementReader, HddmError, HddmFileReader,
         HddmFileWriter, HddmModel, HddmPrimitiveRead, HddmPrimitiveWrite, HddmRead,
-        HddmReadPlanned, HddmReader, HddmResult, HddmSchema, HddmString, HddmWrite, HddmWriter,
-        Integrity, ModelPlan, build_model_plan, validate_models,
+        HddmReadPlanned, HddmReader, HddmResult, HddmSchema, HddmStreamReader, HddmStreamWriter,
+        HddmString, HddmWrite, HddmWriter, Integrity, ModelPlan, build_model_plan, validate_models,
     };
 }
 
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     fs::File,
-    io::{self, BufReader, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
 };
 
@@ -74,15 +74,31 @@ impl HddmFile {
     }
 }
 
-pub struct HddmFileReader {
+/// An HDDM reader backed by a buffered file.
+pub type HddmFileReader = HddmStreamReader<BufReader<File>>;
+
+/// Reads the header and records of an HDDM byte stream.
+pub struct HddmStreamReader<R: BufRead> {
     pub header: HddmModel,
-    records: HddmRecordReader<BufReader<File>>,
+    records: HddmRecordReader<R>,
     plan_cache: HashMap<usize, ModelPlan>,
 }
 impl HddmFileReader {
     pub fn open<P: AsRef<Path>>(path: P) -> HddmResult<Self> {
-        let file = File::open(path)?;
-        let mut raw = BufReader::new(file);
+        Self::from_reader(File::open(path)?)
+    }
+}
+
+impl<R: Read> HddmStreamReader<BufReader<R>> {
+    /// Buffer a byte source and read its HDDM header.
+    pub fn from_reader(raw: R) -> HddmResult<Self> {
+        Self::from_bufread(BufReader::new(raw))
+    }
+}
+
+impl<R: BufRead> HddmStreamReader<R> {
+    /// Read the HDDM header from an existing buffered source.
+    pub fn from_bufread(mut raw: R) -> HddmResult<Self> {
         let (header, _) = read_header_streaming(&mut raw)?;
         Ok(Self {
             header,
@@ -90,9 +106,6 @@ impl HddmFileReader {
             plan_cache: HashMap::new(),
         })
     }
-}
-
-impl HddmFileReader {
     pub fn header(&self) -> &HddmModel {
         &self.header
     }
@@ -137,6 +150,21 @@ impl HddmFileReader {
         Self::decode_record(payload, plan).map(Some)
     }
 
+    /// Skip one record without decoding its fields. Returns `false` at clean EOF.
+    /// Checks framing and verifies the record's CRC32 when present.
+    pub fn skip_record(&mut self) -> HddmResult<bool> {
+        self.records.skip_record()
+    }
+
+    /// Skip up to `count` records and return how many were skipped before EOF.
+    pub fn skip_records(&mut self, count: usize) -> HddmResult<usize> {
+        let mut skipped = 0;
+        while skipped < count && self.skip_record()? {
+            skipped += 1;
+        }
+        Ok(skipped)
+    }
+
     fn plan_for<'a, T: HddmSchema>(
         input: &HddmModel,
         plans: &'a mut HashMap<usize, ModelPlan>,
@@ -169,8 +197,12 @@ impl HddmFileReader {
     }
 }
 
-pub struct HddmFileWriter {
-    records: HddmRecordWriter<BufWriter<File>>,
+/// An HDDM writer backed by a locked, buffered file.
+pub type HddmFileWriter = HddmStreamWriter<BufWriter<File>>;
+
+/// Writes a header and schema-checked records to an HDDM byte stream.
+pub struct HddmStreamWriter<W: Write> {
+    records: HddmRecordWriter<W>,
     schema: HddmModel,
     layout: ElementLayout,
     accepted_models: HashSet<usize>,
@@ -193,9 +225,7 @@ impl HddmFileWriter {
         let WriteMode::Create { model } = mode else {
             return Self::open_append(path.as_ref(), None, Some(compression));
         };
-        let header = format_stream_header(&model)?;
-        let (schema, _) = read_hddm_header_from_bytes(model.as_bytes())?;
-        let layout = Self::record_layout(&schema)?;
+        let prepared = Self::prepare_header(&model)?;
         let file = File::options()
             .write(true)
             .create(true)
@@ -203,9 +233,7 @@ impl HddmFileWriter {
             .open(path)?;
         lock_output_file(&file)?;
         file.set_len(0)?;
-        let mut raw = BufWriter::new(file);
-        raw.write_all(header.as_bytes())?;
-        let mut writer = Self::from_output(raw, schema, layout, None);
+        let mut writer = Self::create_output(BufWriter::new(file), prepared)?;
         writer.set_compression(compression)?;
         Ok(writer)
     }
@@ -260,9 +288,31 @@ impl HddmFileWriter {
             Some(status),
         ))
     }
+}
+
+impl<W: Write> HddmStreamWriter<W> {
+    /// Write the model header to a byte sink. Pass a `BufWriter` to buffer writes.
+    pub fn from_writer(raw: W, model: impl AsRef<str>) -> HddmResult<Self> {
+        Self::create_output(raw, Self::prepare_header(model.as_ref())?)
+    }
+
+    fn prepare_header(model: &str) -> HddmResult<(String, HddmModel, ElementLayout)> {
+        let header = format_stream_header(model)?;
+        let (schema, _) = read_hddm_header_from_bytes(model.as_bytes())?;
+        let layout = Self::record_layout(&schema)?;
+        Ok((header, schema, layout))
+    }
+
+    fn create_output(
+        mut raw: W,
+        (header, schema, layout): (String, HddmModel, ElementLayout),
+    ) -> HddmResult<Self> {
+        raw.write_all(header.as_bytes())?;
+        Ok(Self::from_output(raw, schema, layout, None))
+    }
 
     fn from_output(
-        raw: BufWriter<File>,
+        raw: W,
         schema: HddmModel,
         layout: ElementLayout,
         resume: Option<StreamStatus>,
@@ -345,9 +395,15 @@ impl HddmFileWriter {
         self.records.flush()
     }
 
-    /// Flush buffered bytes, close the file, and report any output error.
-    pub fn finish(mut self) -> HddmResult<()> {
-        self.records.flush()
+    /// Flush buffered bytes and drop the underlying writer, closing an owned file.
+    pub fn finish(self) -> HddmResult<()> {
+        self.into_inner().map(drop)
+    }
+
+    /// Flush buffered bytes and return the underlying writer.
+    pub fn into_inner(mut self) -> HddmResult<W> {
+        self.flush()?;
+        Ok(self.records.into_inner())
     }
 }
 

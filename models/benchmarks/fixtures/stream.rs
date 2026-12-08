@@ -1,4 +1,9 @@
-use std::{env, error::Error};
+use std::{
+    env,
+    error::Error,
+    fs::File,
+    io::{BufReader, BufWriter},
+};
 
 use hddm::{Compression, Integrity};
 
@@ -8,9 +13,23 @@ mod model {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().collect();
-    let append = args.get(1).is_some_and(|arg| arg == "--append");
-    let [source, destination, changes @ ..] = &args[1 + usize::from(append)..] else {
-        return Err("Usage: worker [--append] INPUT OUTPUT [RECORD FLAGS]...".into());
+    let (append, skip, files) = match args.as_slice() {
+        [_, flag, files @ ..] if flag == "--append" => (true, 0, files),
+        [_, flag, count, files @ ..] if flag == "--skip" => (
+            false,
+            count
+                .to_str()
+                .ok_or("expected a skip count")?
+                .parse::<usize>()?,
+            files,
+        ),
+        [_, files @ ..] => (false, 0, files),
+        [] => unreachable!(),
+    };
+    let [source, destination, changes @ ..] = files else {
+        return Err(
+            "Usage: worker [--append | --skip COUNT] INPUT OUTPUT [RECORD FLAGS]...".into(),
+        );
     };
     if changes.len() % 2 != 0 {
         return Err("Each record index needs stream flags".into());
@@ -30,11 +49,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect::<Result<_, _>>()?;
     let mut schedule = schedule.into_iter().peekable();
-    let mut input = model::open(source)?;
+    let mut input = if skip == 0 {
+        model::from_reader(File::open(source)?)?
+    } else {
+        model::from_bufread(BufReader::with_capacity(31, File::open(source)?))?
+    };
+    if input.skip_records(skip)? != skip {
+        return Err("Unexpected EOF while skipping records".into());
+    }
     let mut output = if append {
         model::append(destination)?
     } else {
-        model::create(destination)?
+        model::from_writer(BufWriter::new(File::create(destination)?))?
     };
     let mut count = 0;
     for record in input.records::<model::Root>()? {

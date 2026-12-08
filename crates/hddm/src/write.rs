@@ -278,6 +278,10 @@ impl<W: Write> HddmRecordWriter<W> {
         self.check_output(result)
     }
 
+    pub(crate) fn into_inner(self) -> W {
+        self.raw
+    }
+
     fn check_writable(&self) -> HddmResult<()> {
         if self.failed {
             return Err(

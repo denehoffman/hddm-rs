@@ -38,15 +38,60 @@ impl<R: BufRead> HddmRecordReader<R> {
         self.read_record_payload(payload, true)
     }
 
+    pub(crate) fn skip_record(&mut self) -> HddmResult<bool> {
+        let Some(size_bytes) = self.next_record_size(false)? else {
+            return Ok(false);
+        };
+        let mut remaining = i32::from_be_bytes(size_bytes) as usize;
+        let mut crc = self.record_crc(&size_bytes);
+        while remaining != 0 {
+            let bytes = self.fill_decoded()?;
+            let width = bytes.len().min(remaining);
+            if width == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            if let Some(crc) = &mut crc {
+                crc.update(&bytes[..width]);
+            }
+            if self.status.compression == Compression::None {
+                self.raw.consume(width);
+            } else {
+                self.block.consume(width);
+            }
+            remaining -= width;
+        }
+        self.verify_record_crc(crc)?;
+        Ok(true)
+    }
+
     fn read_record_payload(
         &mut self,
         payload: &mut Vec<u8>,
         validating_append: bool,
     ) -> HddmResult<bool> {
         payload.clear();
+        let Some(size_bytes) = self.next_record_size(validating_append)? else {
+            return Ok(false);
+        };
+        let size = i32::from_be_bytes(size_bytes) as usize;
+        // Grow as bytes arrive so a truncated record cannot force a large allocation.
+        while payload.len() < size {
+            let start = payload.len();
+            payload.resize(size.min(start + 64 * 1024), 0);
+            self.read_decoded_exact(&mut payload[start..])?;
+        }
+        let mut crc = self.record_crc(&size_bytes);
+        if let Some(crc) = &mut crc {
+            crc.update(payload);
+        }
+        self.verify_record_crc(crc)?;
+        Ok(true)
+    }
+
+    fn next_record_size(&mut self, validating_append: bool) -> HddmResult<Option<[u8; 4]>> {
         loop {
-            let Some(size_bytes) = self.next_record_size()? else {
-                return Ok(false);
+            let Some(size_bytes) = self.next_frame_word()? else {
+                return Ok(None);
             };
             let size = i32::from_be_bytes(size_bytes);
             match size {
@@ -78,42 +123,40 @@ impl<R: BufRead> HddmRecordReader<R> {
                         "invalid HDDM record size: {size}"
                     )));
                 }
-                size => {
-                    let size = size as usize;
-                    // Grow as bytes arrive so a truncated record cannot force a large allocation.
-                    while payload.len() < size {
-                        let start = payload.len();
-                        payload.resize(size.min(start + 64 * 1024), 0);
-                        self.read_decoded_exact(&mut payload[start..])?;
-                    }
-                    if self.status.integrity == Integrity::Crc32 {
-                        let mut trailer = [0; 4];
-                        self.read_decoded_exact(&mut trailer)?;
-                        let mut crc = Crc::new();
-                        crc.update(&size_bytes);
-                        crc.update(payload);
-                        let recorded = u32::from_be_bytes(trailer);
-                        if crc.sum() != recorded {
-                            return Err(HddmError::FormatError(format!(
-                                "HDDM CRC32 mismatch: stored {recorded:#010x}, computed {:#010x}",
-                                crc.sum()
-                            )));
-                        }
-                    }
-                    return Ok(true);
-                }
+                _ => return Ok(Some(size_bytes)),
             }
         }
     }
 
-    fn next_record_size(&mut self) -> HddmResult<Option<[u8; 4]>> {
+    fn record_crc(&self, size_bytes: &[u8; 4]) -> Option<Crc> {
+        (self.status.integrity == Integrity::Crc32).then(|| {
+            let mut crc = Crc::new();
+            crc.update(size_bytes);
+            crc
+        })
+    }
+
+    fn verify_record_crc(&mut self, crc: Option<Crc>) -> HddmResult<()> {
+        if let Some(crc) = crc {
+            let mut trailer = [0; 4];
+            self.read_decoded_exact(&mut trailer)?;
+            let recorded = u32::from_be_bytes(trailer);
+            let computed = crc.sum();
+            if computed != recorded {
+                return Err(HddmError::FormatError(format!(
+                    "HDDM CRC32 mismatch: stored {recorded:#010x}, computed {computed:#010x}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn next_frame_word(&mut self) -> HddmResult<Option<[u8; 4]>> {
         if self.status.compression == Compression::None {
             return read_word_or_eof(&mut self.raw);
         }
-        while self.block_empty() {
-            if !self.load_next_block()? {
-                return Ok(None);
-            }
+        if self.fill_decoded()?.is_empty() {
+            return Ok(None);
         }
         let mut size = [0; 4];
         self.read_decoded_exact(&mut size)?;
@@ -134,17 +177,32 @@ impl<R: BufRead> HddmRecordReader<R> {
         self.block.position() as usize == self.block.get_ref().len()
     }
 
+    fn fill_decoded(&mut self) -> HddmResult<&[u8]> {
+        if self.status.compression == Compression::None {
+            return Ok(self.raw.fill_buf()?);
+        }
+        while self.block_empty() {
+            if !self.load_next_block()? {
+                return Ok(&[]);
+            }
+        }
+        Ok(self.block.fill_buf()?)
+    }
+
     fn read_decoded_exact(&mut self, mut out: &mut [u8]) -> HddmResult<()> {
         if self.status.compression == Compression::None {
             self.raw.read_exact(out)?;
             return Ok(());
         }
         while !out.is_empty() {
-            if self.block_empty() && !self.load_next_block()? {
+            let bytes = self.fill_decoded()?;
+            let width = bytes.len().min(out.len());
+            if width == 0 {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             }
-            let n = self.block.read(out)?;
-            out = &mut out[n..];
+            out[..width].copy_from_slice(&bytes[..width]);
+            self.block.consume(width);
+            out = &mut out[width..];
         }
         Ok(())
     }

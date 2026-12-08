@@ -79,7 +79,7 @@ file.finish()?;
 
 Use the generated `append` helper or `HddmFile::append_for::<MyType>(path)` to check the existing header against a record type. `HddmFile::append(path)` uses the schema in the existing header. Append scans the records and verifies framing and any CRC32 checksums before returning a writer. New records inherit the compression and integrity settings at the end of the file.
 
-Rust writers take an exclusive file lock. Call `finish()` to flush the data, close the file, and release the lock before reopening it for append.
+`HddmFile` writers take an exclusive file lock. Call `finish()` to flush the data, close the file, and release the lock before reopening it for append.
 
 ### Reading a file
 
@@ -92,6 +92,22 @@ while let Some(event) = file.read_record::<MyType>()? {
 ```
 
 When reading another version of the same HDDM class, generated bindings match child elements by name. Missing children and branches with incompatible attribute layouts or occurrence bounds are returned as absent. Attribute order is part of the layout.
+
+### Buffered streams and record skipping
+
+Use `HddmStreamReader::from_reader` for a `Read` source and `from_bufread` for an existing `BufRead`. `HddmStreamWriter::from_writer` accepts a `Write` sink, including a `BufWriter`. Call `finish()` to flush and drop the sink or `into_inner()` to flush and take it back.
+
+The generated helpers can read and write streams directly. `skip_record()` returns whether it found a record. `skip_records(n)` returns the number skipped before EOF. Both check framing and any CRC32 checksum while bypassing field decoding.
+
+```rust
+let mut input = model::from_bufread(std::io::stdin().lock())?;
+input.skip_records(10)?;
+let mut output = model::from_writer(std::io::BufWriter::new(std::io::stdout().lock()))?;
+for record in input.records::<model::Root>()? {
+    output.write_record(&record?)?;
+}
+output.finish()?;
+```
 
 ### Derive Macros
 

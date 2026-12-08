@@ -104,6 +104,7 @@ def check_stream_exchange(source, build, tools, directory, c, plain_writer):
                        expected=plain, arguments=verify_flags)
 
     check_split_compressed_records(case, plain, cpp, rust)
+    check_stream_skips(case, plain, rust)
     check_corrupt_crc(case, plain, cpp, rust)
     check_native_appends(case, plain, c, cpp, rust, schedules)
 
@@ -181,6 +182,19 @@ def check_split_compressed_records(directory, plain, cpp, rust):
         for label, worker in (("C++", cpp), ("Rust", rust)):
             check_copy([worker], source, directory / f"split-{name}-{label}.hddm",
                        f"{name}: {label} decoded records split across blocks", STREAM_RECORDS, expected=plain)
+
+
+def check_stream_skips(directory, plain, rust):
+    header, records = stream_bytes(plain)
+    for fixture, skip in (("combined-switches-C++", 2051), ("split-records-zlib", 1), ("split-records-bzip2", 1)):
+        offset = 0
+        for _ in range(skip):
+            offset += 4 + unpack_from(">I", records, offset)[0]
+        expected = directory / f"{fixture}-expected-suffix.hddm"
+        expected.write_bytes(header + records[offset:])
+        check_copy([rust, "--skip", str(skip)], directory / f"{fixture}.hddm",
+                   directory / f"{fixture}-rust-suffix.hddm", f"{fixture}: Rust skipped {skip} records and decoded",
+                   STREAM_RECORDS - skip, expected=expected)
 
 
 def check_corrupt_crc(directory, plain, cpp, rust):

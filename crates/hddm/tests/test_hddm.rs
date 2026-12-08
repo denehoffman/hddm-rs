@@ -1,11 +1,12 @@
 use std::{
     fs,
-    io::{ErrorKind, Write},
+    io::{BufReader, BufWriter, Cursor, ErrorKind, Read, Write},
 };
 
 use hddm::{
     Compression, ElementReader, HddmError, HddmFile, HddmPrimitiveRead, HddmPrimitiveWrite,
-    HddmRead, HddmResult, HddmSchema, HddmString, HddmWrite, HddmWriter, Integrity, Particle,
+    HddmRead, HddmResult, HddmSchema, HddmStreamReader, HddmStreamWriter, HddmString, HddmWrite,
+    HddmWriter, Integrity, Particle,
 };
 
 const MODEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -149,6 +150,124 @@ fn test_roundtrip() -> HddmResult<()> {
     assert_eq!(remaining.next().transpose()?.as_ref(), Some(&events[1]));
     assert!(remaining.next().is_none());
     assert!(remaining.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn stream_roundtrip_with_a_short_reader_and_a_buffered_writer() -> HddmResult<()> {
+    struct OneByteReader<R>(R);
+
+    impl<R: Read> Read for OneByteReader<R> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let width = out.len().min(1);
+            self.0.read(&mut out[..width])
+        }
+    }
+
+    let events = generate_events();
+    let mut output = HddmStreamWriter::from_writer(BufWriter::with_capacity(5, Vec::new()), MODEL)?;
+    output.set_integrity(Integrity::Crc32)?;
+    output.write_record(&events[0])?;
+    output.set_compression(Compression::Bzip2)?;
+    output.write_record(&events[1])?;
+    let buffer = output.into_inner()?;
+    assert!(buffer.buffer().is_empty());
+    let bytes = buffer.into_inner().map_err(|error| error.into_error())?;
+
+    let mut input = HddmStreamReader::from_reader(OneByteReader(bytes.as_slice()))?;
+    assert_eq!(input.header().class_name.as_deref(), Some("x"));
+    assert_eq!(
+        input.records::<Hddm>()?.collect::<HddmResult<Vec<_>>>()?,
+        events
+    );
+    Ok(())
+}
+
+#[test]
+fn stream_skip_counts_records_across_mode_changes() -> HddmResult<()> {
+    let events = generate_events();
+    let mut output = HddmStreamWriter::from_writer(Vec::new(), MODEL)?;
+    output.write_record(&events[0])?;
+    output.set_compression(Compression::Zlib)?;
+    output.set_integrity(Integrity::Crc32)?;
+    output.write_record(&events[1])?;
+    output.set_compression(Compression::Bzip2)?;
+    output.write_record(&events[0])?;
+    output.write_record(&events[1])?;
+    let bytes = output.into_inner()?;
+
+    let raw = BufReader::with_capacity(3, Cursor::new(bytes.as_slice()));
+    let mut input = HddmStreamReader::from_bufread(raw)?;
+    assert_eq!(input.skip_records(0)?, 0);
+    assert!(input.skip_record()?);
+    assert_eq!(input.skip_records(2)?, 2);
+    assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(&events[1]));
+    assert!(!input.skip_record()?);
+
+    let mut input = HddmStreamReader::from_bufread(bytes.as_slice())?;
+    assert_eq!(input.skip_records(10)?, 4);
+    Ok(())
+}
+
+#[test]
+fn skips_framed_payload_without_decoding_its_fields() -> HddmResult<()> {
+    let event = Hddm { student: None };
+    let mut output = HddmStreamWriter::from_writer(Vec::new(), MODEL)?;
+    output.write_record(&event)?;
+    let mut bytes = output.into_inner()?;
+    let first_record = bytes.len() - 8;
+    let invalid = [4_i32, 32].into_iter().flat_map(i32::to_be_bytes);
+    bytes.splice(first_record..first_record, invalid);
+
+    let mut input = HddmStreamReader::from_bufread(bytes.as_slice())?;
+    assert!(input.skip_record()?);
+    assert_eq!(input.read_record::<Hddm>()?, Some(event));
+    assert_eq!(input.skip_records(5)?, 0);
+    Ok(())
+}
+
+#[test]
+fn stream_skip_reports_corrupt_crc_and_truncated_data() -> HddmResult<()> {
+    let mut output =
+        HddmStreamWriter::from_writer(Vec::new(), MODEL)?.with_integrity(Integrity::Crc32)?;
+    output.write_record(&generate_events()[0])?;
+    let mut bytes = output.into_inner()?;
+    let mut input = HddmStreamReader::from_bufread(&bytes[..bytes.len() - 1])?;
+    assert!(matches!(
+        input.skip_record(),
+        Err(HddmError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof
+    ));
+
+    *bytes.last_mut().unwrap() ^= 1;
+    let mut input = HddmStreamReader::from_bufread(bytes.as_slice())?;
+    assert!(matches!(
+        input.skip_record(),
+        Err(HddmError::FormatError(message)) if message.contains("CRC32 mismatch")
+    ));
+    Ok(())
+}
+
+#[test]
+fn stream_writer_validates_before_output_and_reports_flush_errors() -> HddmResult<()> {
+    struct FlushFails;
+
+    impl Write for FlushFails {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("failed to flush"))
+        }
+    }
+
+    let mut destination = Vec::new();
+    assert!(HddmStreamWriter::from_writer(&mut destination, "<HDDM>").is_err());
+    assert!(destination.is_empty());
+
+    let mut output = HddmStreamWriter::from_writer(BufWriter::new(FlushFails), MODEL)?;
+    output.write_record(&Hddm { student: None })?;
+    assert!(matches!(output.finish(), Err(HddmError::IoError(_))));
     Ok(())
 }
 
