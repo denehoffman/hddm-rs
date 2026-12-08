@@ -5,8 +5,10 @@ Rust tooling for reading, writing, and generating bindings for the **HDDM (Hiera
 This project provides:
 
 - `hddm` — core runtime (read/write, compression, schema handling)
-- `hddm-derive` — derive macros for creating
+- `hddm-derive` — derive macros for HDDM record types
 - `hddm-rs` — code generator + CLI for producing Rust bindings from HDDM headers
+
+[0.3.0 release notes](docs/releases/0.3.0.md) · [Migration guide](MIGRATION.md)
 
 ---
 
@@ -18,8 +20,9 @@ While not a direct port of the original HDDM C++ code, it is important to recogn
 
 ## Features
 
-- Read and write plain HDDM streams
-- Opt-in zlib and bzip2 compression
+- Read and write plain HDDM streams for C and C++ interchange
+- Opt-in zlib, bzip2, and CRC32 for C++ interchange
+- Buffered file and stream I/O, validated append, record skipping, and seeking
 - Code generation from HDDM headers
 - Derive macros for manual models
 
@@ -27,32 +30,27 @@ While not a direct port of the original HDDM C++ code, it is important to recogn
 
 ## Benchmarks
 
-On a 200,000-record GlueX detector workload, Rust delivered **9% higher read throughput** and
-**50% higher write throughput** than the faster C reference in each operation. It reached
-**5.6× the C++ read throughput** and **7.0× the C++ write throughput**.
+On the 0.3.0 plain HDDM benchmark, Rust read **18% faster** and wrote **41% faster** than
+the pinned C bindings. It reached **4.4× the C++ read throughput** and **4.7× the C++ write throughput**.
 
 | Implementation | Read (records/s) | Write (records/s) | Read peak RSS (MiB) | Write peak RSS (MiB) |
 | :--- | ---: | ---: | ---: | ---: |
-| **Rust** | **885,082** | **801,006** | 2.05 | 1.95 |
-| Jefferson Lab C | 810,783 | 533,787 | **1.75** | **1.70** |
-| Jefferson Lab C++ | 158,396 | 114,612 | 1.94 | 1.91 |
-| Richard Jones C | 815,644 | 531,810 | **1.75** | **1.69** |
-| Richard Jones C++ | 158,837 | 111,622 | 1.94 | 1.92 |
+| **Rust** | **1,202,856** | **1,218,016** | 2.64 | 2.62 |
+| Native C | 1,020,075 | 864,362 | 2.75 | 2.64 |
+| Native C++ | 275,103 | 257,724 | 4.14 | 4.16 |
 
-Measured on an Apple M4 MacBook Air running macOS 27.0.1 with Rust 1.93.0 and Apple Clang 21.0.0.
-Figures are medians of five trials per operation after one warm-up. All implementations use generated
-bindings for the same [time-of-flight model](models/simple1.hddm) with 32 hits per record. Reads use a
-shared 81.6 MiB uncompressed file and a warm file cache. Writes include event construction and file
-close. The benchmark checks that all writers emit byte-identical record payloads. Both reference
-repositories were pinned to `4cae0501`. The C implementation generally outperforms both C++ and Rust 
-in memory usage, and Rust tends to be the worst here, but only by a small margin.
+Measured on one core of an AMD Ryzen 7 3700X on Linux x86-64 with Rust 1.99.0 and GCC 15.3.0.
+Figures are medians of seven trials after one warm-up, using 200,000 records with 32 time-of-flight hits
+per record. Reads use a shared 81.6 MiB file and a warm file cache. Writes include event construction and
+file close. The benchmark checks that all writers emit byte-identical record payloads. Both native
+references pin `4cae0501`, so the table reports one build for each native language.
 
 ```sh
-git submodule update --init -- models/benchmarks/references
-just benchmark
+git submodule update --init -- models/benchmarks/references/jeffersonlab
+just benchmark --reference native=models/benchmarks/references/jeffersonlab --repeats 7
 ```
 
-See the [benchmark instructions](models/benchmarks/README.md) for build requirements and options.
+Build requirements, benchmark options, and the zlib, bzip2, and CRC32 results are in the [benchmark guide](models/benchmarks/README.md).
 
 ---
 

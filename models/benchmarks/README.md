@@ -20,9 +20,25 @@ just benchmark --compression bzip2
 
 The runner requires macOS or Linux, Just, Python 3.9 or newer, Rust and Cargo, CMake, C and C++20 compilers, Xerces-C, HDF5, zlib, and bzip2. Linux also needs `pkg-config` and the libtirpc development files for the C XDR API. Build artifacts and fixtures go in the system temporary directory. Set `TMPDIR` to choose the filesystem for the fixtures and writes.
 
-All workers generate bindings from [`simple1.hddm`](../simple1.hddm) and use release builds. The test writes one physics event per record with four time-of-flight slabs, two sides per slab, and four hits per side. Before measuring, it checks that all writers emit byte-identical record payloads for 1,025 records, covering one full cycle of the hit values. Each reader decodes the same file and checks the record count and a checksum of the event number, run number, and last hit time. Rust reads through `HddmFileReader::records`. The timed write includes record construction, serialization, and closing the output file. The timed read includes opening the file, decoding records, computing the checksum, and releasing the records.
+All workers generate bindings from the same model and use release builds. The test writes one physics event per record with four time-of-flight slabs, two sides per slab, and four hits per side. Before measuring, it compares payloads for 1,025 records, covering one full cycle of the hit values. Each reader decodes the same file and checks the record count and a checksum of the event number, run number, and last hit time. Rust reads through `HddmFileReader::records`. The timed write includes record construction, serialization, and closing the output file. The timed read includes opening the file, decoding records, computing the checksum, and releasing the records. [Benchmark model](../simple1.hddm)
 
 Each trial launches a fresh process. The runner gives each worker one warm-up per operation and rotates the worker order between trials. It reports median elapsed time, records per second, peak resident memory (RSS) in MiB, and file size. Peak RSS comes from `wait4` on macOS and `VmHWM` in `/proc/self/status` on Linux. Reads use the warmed filesystem cache. Writes use normal buffered I/O without `fsync`. The default plain mode compares Rust with C and C++. Compression or CRC32 compares Rust with C++ and checks decoded payloads across the readers before timing.
+
+## 0.3.0 results
+
+The plain and compressed benchmarks used one core of an AMD Ryzen 7 3700X on Linux x86-64 with Rust 1.99.0 and GCC 15.3.0. Both upstream checkouts pin the same revision, `4cae0501ffd8bfa4646288dabd297127eeaf94e1`, so the benchmark used one native C build and one native C++ build. The plain comparison used 200,000 records and seven measured trials. [Plain throughput and peak memory](../../README.md#benchmarks)
+
+The following runs used 50,000 records and five measured trials after one warm-up. Each read trial used the same Rust-written fixture for both readers. File sizes in the table describe each writer's output.
+
+| Mode | Rust read (records/s) | C++ read (records/s) | Rust write (records/s) | C++ write (records/s) | Rust file (MiB) | C++ file (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CRC32 | 873,670 | 184,491 | 789,416 | 173,722 | 20.60 | 20.60 |
+| zlib | 1,098,264 | 273,894 | 255,960 | 99,035 | 1.28 | 1.76 |
+| zlib + CRC32 | 1,025,796 | 241,679 | 267,333 | 92,994 | 1.55 | 2.04 |
+| bzip2 | 196,893 | 125,488 | 53,793 | 38,041 | 0.92 | 0.58 |
+| bzip2 + CRC32 | 133,673 | 86,784 | 35,693 | 26,590 | 1.37 | 0.97 |
+
+Rust writes bzip2 at level 9 in batches of up to 256 KiB. The C++ writer also uses level 9 and groups more records into each compressed block. On this workload the larger C++ blocks produced smaller bzip2 files.
 
 ## C interoperability check
 
