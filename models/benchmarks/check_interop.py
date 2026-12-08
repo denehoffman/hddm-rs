@@ -107,6 +107,62 @@ def check_stream_exchange(source, build, tools, directory, c, plain_writer):
     check_stream_skips(case, plain, rust)
     check_corrupt_crc(case, plain, cpp, rust)
     check_native_appends(case, plain, c, cpp, rust, schedules)
+    check_record_positions(source, build, tools, case, plain, schedules)
+
+
+def check_record_positions(source, build, tools, directory, plain, schedules):
+    case = directory / "positions"
+    case.mkdir()
+    cpp = build_cpp_worker(source, build, case, MODEL, "a", FIXTURES / "positions.cpp", optimization="-O0")
+    rust = build_rust_worker(tools, case, MODEL, FIXTURES / "positions.rs")
+
+    def index(worker, stream):
+        positions = [line.split() for line in run_build([worker, "index", stream]).splitlines()]
+        if len(positions) != STREAM_RECORDS or any(
+                len(fields) != 4 or fields[0] != str(i) for i, fields in enumerate(positions)):
+            raise RuntimeError(f"{stream.stem}: {worker.name} did not index every event")
+        return positions
+
+    def seek(worker, stream, positions):
+        fields = [field for position in positions for field in position[1:]]
+        expected = [position[0] for position in positions]
+        if run_build([worker, "seek", stream, *fields]).splitlines() != expected:
+            raise RuntimeError(f"{stream.stem}: {worker.name} did not seek to the indexed events")
+
+    streams = [plain, *(directory / f"{name}-{writer}.hddm"
+                        for name in schedules for writer in ("C++", "Rust"))]
+    # Seek in both directions and revisit records on each side of mode changes.
+    targets = (STREAM_RECORDS - 1, 0, 2048, 63, 64, 65, 512, 511, 2047, 1, 0)
+    for stream in streams:
+        native = index(cpp, stream)
+        indexed = index(rust, stream)
+        if native != indexed:
+            mismatch = next((a, b) for a, b in zip(native, indexed) if a != b)
+            raise RuntimeError(f"{stream.stem}: C++ and Rust positions differ {mismatch}")
+        seek(rust, stream, [native[i] for i in targets])
+        seek(cpp, stream, [indexed[i] for i in targets])
+    print(f"Positions: Rust and C++ exchanged record positions across {len(streams)} files", flush=True)
+
+    for name, status in (("zlib", 0x111), ("bzip2", 0x121)):
+        stream = directory / f"split-records-{name}.hddm"
+        header, data = stream_bytes(stream)
+        # The first size word starts in block one. The second record starts two
+        # bytes into block four, after the final two bytes of the first CRC32.
+        first_block = 16
+        fourth_block = first_block
+        for _ in range(3):
+            fourth_block += 4 + unpack_from(">I", data, fourth_block)[0]
+        expected = [
+            ["0", str(len(header) + first_block), "0", str(status)],
+            ["1", str(len(header) + fourth_block), "2", str(status)],
+        ]
+        indexed = index(rust, stream)
+        if indexed[:2] != expected:
+            raise RuntimeError(f"{stream.stem}: incorrect split record positions {indexed[:2]}")
+        targets = [indexed[i] for i in (1, STREAM_RECORDS - 1, 0, 1)]
+        seek(rust, stream, targets)
+        seek(cpp, stream, targets)
+    print("Positions: Rust and C++ sought Rust-indexed records split across zlib and bzip2 blocks", flush=True)
 
 
 def check_native_appends(directory, plain, c, cpp, rust, schedules):

@@ -109,6 +109,28 @@ for record in input.records::<model::Root>()? {
 output.finish()?;
 ```
 
+### Record positions and seeking
+
+File readers and buffered sources that implement `Seek` can save the position
+of a record after reading or skipping it. Seeking to that position makes it the
+next record. Save positions with the unchanged file they refer to.
+
+```rust
+let mut input = model::open("events.hddm")?;
+if input.skip_record()? {
+    let position = input.record_position()?.expect("record was skipped");
+    input.seek_to_record(position)?;
+    let record = input.read_record::<model::Root>()?;
+}
+```
+
+`RecordPosition` stores the absolute start offset, the decoded block offset,
+and the compression and integrity flags, matching the C++ reader's
+`streamposition`. For files whose records span compressed
+blocks, build the index with Rust. The original C++ reader can report incorrect
+positions when a record spans blocks. Open a fresh C++ reader when seeking
+from a compressed region back to a plain region.
+
 ### Derive Macros
 
 You can define your own HDDM-compatible types:

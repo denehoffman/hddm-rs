@@ -4,22 +4,34 @@ use bzip2::read::BzDecoder;
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 
 use crate::{
-    Compression, HddmError, HddmResult, Integrity,
+    Compression, HddmError, HddmResult, Integrity, RecordPosition,
     stream::{STATUS_MARKER, StreamStatus},
 };
 
+mod position;
+use position::TrackedInput;
+
 pub(crate) struct HddmRecordReader<R: BufRead> {
-    raw: R,
+    raw: TrackedInput<R>,
     status: StreamStatus,
+    status_bits: u32,
     block: Cursor<Vec<u8>>,
+    block_start: u64,
+    // Keep the offset relative to the record data until a seekable source supplies its origin.
+    last_position: Option<RecordPosition>,
+    seek_failed: bool,
 }
 
 impl<R: BufRead> HddmRecordReader<R> {
     pub fn new(raw: R) -> Self {
         Self {
-            raw,
+            raw: TrackedInput::new(raw),
             status: StreamStatus::default(),
+            status_bits: 0,
             block: Cursor::new(Vec::new()),
+            block_start: 0,
+            last_position: None,
+            seek_failed: false,
         }
     }
 
@@ -39,7 +51,7 @@ impl<R: BufRead> HddmRecordReader<R> {
     }
 
     pub(crate) fn skip_record(&mut self) -> HddmResult<bool> {
-        let Some(size_bytes) = self.next_record_size(false)? else {
+        let Some((size_bytes, position)) = self.next_record_size(false)? else {
             return Ok(false);
         };
         let mut remaining = i32::from_be_bytes(size_bytes) as usize;
@@ -61,6 +73,7 @@ impl<R: BufRead> HddmRecordReader<R> {
             remaining -= width;
         }
         self.verify_record_crc(crc)?;
+        self.last_position = Some(position);
         Ok(true)
     }
 
@@ -70,7 +83,7 @@ impl<R: BufRead> HddmRecordReader<R> {
         validating_append: bool,
     ) -> HddmResult<bool> {
         payload.clear();
-        let Some(size_bytes) = self.next_record_size(validating_append)? else {
+        let Some((size_bytes, position)) = self.next_record_size(validating_append)? else {
             return Ok(false);
         };
         let size = i32::from_be_bytes(size_bytes) as usize;
@@ -85,12 +98,21 @@ impl<R: BufRead> HddmRecordReader<R> {
             crc.update(payload);
         }
         self.verify_record_crc(crc)?;
+        self.last_position = Some(position);
         Ok(true)
     }
 
-    fn next_record_size(&mut self, validating_append: bool) -> HddmResult<Option<[u8; 4]>> {
+    fn next_record_size(
+        &mut self,
+        validating_append: bool,
+    ) -> HddmResult<Option<([u8; 4], RecordPosition)>> {
+        if self.seek_failed {
+            return Err(HddmError::FormatError(
+                "seek to a record before continuing after the source position could not be restored".into(),
+            ));
+        }
         loop {
-            let Some(size_bytes) = self.next_frame_word()? else {
+            let Some((size_bytes, position)) = self.next_frame_word()? else {
                 return Ok(None);
             };
             let size = i32::from_be_bytes(size_bytes);
@@ -107,7 +129,7 @@ impl<R: BufRead> HddmRecordReader<R> {
                 STATUS_MARKER => {
                     let mut body = [0; 12];
                     self.read_decoded_exact(&mut body)?;
-                    let status = StreamStatus::read_token_body(body)?;
+                    let (status, bits) = StreamStatus::read_token_body(body)?;
                     if validating_append
                         && self.status.compression != Compression::None
                         && status.compression == Compression::None
@@ -116,14 +138,14 @@ impl<R: BufRead> HddmRecordReader<R> {
                             "cannot append to a stream that returned from compressed to plain output".into(),
                         ));
                     }
-                    self.apply_status(status)?;
+                    self.apply_status(status, bits)?;
                 }
                 size if size < 0 || size % 4 != 0 => {
                     return Err(HddmError::FormatError(format!(
                         "invalid HDDM record size: {size}"
                     )));
                 }
-                _ => return Ok(Some(size_bytes)),
+                _ => return Ok(Some((size_bytes, position))),
             }
         }
     }
@@ -151,25 +173,40 @@ impl<R: BufRead> HddmRecordReader<R> {
         Ok(())
     }
 
-    fn next_frame_word(&mut self) -> HddmResult<Option<[u8; 4]>> {
+    fn next_frame_word(&mut self) -> HddmResult<Option<([u8; 4], RecordPosition)>> {
         if self.status.compression == Compression::None {
-            return read_word_or_eof(&mut self.raw);
+            let position = RecordPosition {
+                block_start: self.raw.offset(),
+                block_offset: 0,
+                block_status: self.status_bits,
+            };
+            return Ok(read_word_or_eof(&mut self.raw)?.map(|word| (word, position)));
         }
         if self.fill_decoded()?.is_empty() {
             return Ok(None);
         }
+        let position = RecordPosition {
+            block_start: self.block_start,
+            block_offset: u32::try_from(self.block.position()).map_err(|_| {
+                HddmError::FormatError(
+                    "HDDM decoded block offset exceeds the native position range".into(),
+                )
+            })?,
+            block_status: self.status_bits,
+        };
         let mut size = [0; 4];
         self.read_decoded_exact(&mut size)?;
-        Ok(Some(size))
+        Ok(Some((size, position)))
     }
 
-    fn apply_status(&mut self, status: StreamStatus) -> HddmResult<()> {
+    fn apply_status(&mut self, status: StreamStatus, bits: u32) -> HddmResult<()> {
         if status.compression != self.status.compression && !self.block_empty() {
             return Err(HddmError::FormatError(
                 "HDDM compression changed before the block ended".into(),
             ));
         }
         self.status = status;
+        self.status_bits = bits;
         Ok(())
     }
 
@@ -208,40 +245,47 @@ impl<R: BufRead> HddmRecordReader<R> {
     }
 
     fn load_next_block(&mut self) -> HddmResult<bool> {
-        let Some(size) = read_word_or_eof(&mut self.raw)? else {
+        let start = self.raw.offset();
+        let Some(decoded) = read_block(&mut self.raw, self.status.compression)? else {
             return Ok(false);
         };
-        let size = i32::from_be_bytes(size);
-        if size <= STATUS_MARKER {
-            return Err(HddmError::FormatError(format!(
-                "invalid HDDM compressed block size: {size}"
-            )));
-        }
-        let mut compressed = Vec::new();
-        (&mut self.raw)
-            .take(size as u64)
-            .read_to_end(&mut compressed)?;
-        if compressed.len() != size as usize {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-        }
-        let decoded = match self.status.compression {
-            Compression::Zlib => decode_zlib(&compressed)?,
-            Compression::Bzip2 => {
-                let mut decoder = BzDecoder::new(compressed.as_slice());
-                let mut decoded = Vec::new();
-                decoder.read_to_end(&mut decoded)?;
-                if decoder.total_in() != compressed.len() as u64 {
-                    return Err(HddmError::FormatError(
-                        "trailing bytes in HDDM bzip2 block".into(),
-                    ));
-                }
-                decoded
-            }
-            Compression::None => unreachable!(),
-        };
+        self.block_start = start;
         self.block = Cursor::new(decoded);
         Ok(true)
     }
+}
+
+fn read_block(raw: &mut impl BufRead, compression: Compression) -> HddmResult<Option<Vec<u8>>> {
+    let Some(size) = read_word_or_eof(raw)? else {
+        return Ok(None);
+    };
+    let size = i32::from_be_bytes(size);
+    if size <= STATUS_MARKER {
+        return Err(HddmError::FormatError(format!(
+            "invalid HDDM compressed block size: {size}"
+        )));
+    }
+    let mut compressed = Vec::new();
+    raw.take(size as u64).read_to_end(&mut compressed)?;
+    if compressed.len() != size as usize {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+    let decoded = match compression {
+        Compression::Zlib => decode_zlib(&compressed)?,
+        Compression::Bzip2 => {
+            let mut decoder = BzDecoder::new(compressed.as_slice());
+            let mut decoded = Vec::new();
+            decoder.read_to_end(&mut decoded)?;
+            if decoder.total_in() != compressed.len() as u64 {
+                return Err(HddmError::FormatError(
+                    "trailing bytes in HDDM bzip2 block".into(),
+                ));
+            }
+            decoded
+        }
+        Compression::None => unreachable!(),
+    };
+    Ok(Some(decoded))
 }
 
 fn read_word_or_eof(raw: &mut impl BufRead) -> HddmResult<Option<[u8; 4]>> {

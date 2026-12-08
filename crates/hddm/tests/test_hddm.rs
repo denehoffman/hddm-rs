@@ -210,6 +210,103 @@ fn stream_skip_counts_records_across_mode_changes() -> HddmResult<()> {
 }
 
 #[test]
+fn record_positions_survive_eof_and_seeks_across_stream_modes() -> HddmResult<()> {
+    let events = generate_events();
+    let mut output = HddmStreamWriter::from_writer(Vec::new(), MODEL)?;
+    output.write_record(&events[0])?;
+    output.set_compression(Compression::Zlib)?;
+    output.set_integrity(Integrity::Crc32)?;
+    output.write_record(&events[1])?;
+    output.set_compression(Compression::Bzip2)?;
+    output.write_record(&events[0])?;
+    let bytes = output.into_inner()?;
+
+    let mut input = HddmStreamReader::from_reader(Cursor::new(bytes))?;
+    assert_eq!(input.record_position()?, None);
+    assert!(input.skip_record()?);
+    let plain = input.record_position()?.unwrap();
+    assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(&events[1]));
+    let zlib = input.record_position()?.unwrap();
+    assert_eq!(
+        input.records::<Hddm>()?.next().transpose()?.as_ref(),
+        Some(&events[0])
+    );
+    let bzip2 = input.record_position()?.unwrap();
+    assert_eq!(
+        [plain.block_status, zlib.block_status, bzip2.block_status],
+        [0, 0x111, 0x121]
+    );
+    assert!(plain.block_start < zlib.block_start);
+    assert!(zlib.block_start < bzip2.block_start);
+    assert!(!input.skip_record()?);
+    assert_eq!(input.record_position()?, Some(bzip2));
+
+    let invalid = |position: hddm::RecordPosition| hddm::RecordPosition {
+        block_offset: u32::MAX,
+        ..position
+    };
+    // Test an invalid offset in the current block and after loading a different block.
+    assert!(input.seek_to_record(invalid(bzip2)).is_err());
+    assert!(input.seek_to_record(invalid(zlib)).is_err());
+    assert_eq!(input.record_position()?, Some(bzip2));
+    assert!(!input.skip_record()?);
+
+    for (position, event) in [(zlib, &events[1]), (plain, &events[0]), (bzip2, &events[0])] {
+        input.seek_to_record(position)?;
+        assert_eq!(input.record_position()?, None);
+        assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(event));
+        assert_eq!(input.record_position()?, Some(position));
+    }
+    Ok(())
+}
+
+#[test]
+fn positions_are_absolute_and_failed_seeks_preserve_the_next_record() -> HddmResult<()> {
+    let preamble = b"bytes before HDDM";
+    let event = Hddm { student: None };
+    let mut output = HddmStreamWriter::from_writer(preamble.to_vec(), MODEL)?;
+    output.write_record(&event)?;
+    output.write_record(&event)?;
+    let bytes = output.into_inner()?;
+    let mut cursor = Cursor::new(bytes.as_slice());
+    cursor.set_position(preamble.len() as u64);
+    let mut input = HddmStreamReader::from_bufread(BufReader::with_capacity(11, cursor))?;
+
+    assert!(input.skip_record()?);
+    let first = input.record_position()?.unwrap();
+    assert_eq!(first.block_start, bytes.len() as u64 - 16);
+    for invalid in [
+        hddm::RecordPosition {
+            block_start: first.block_start - 1,
+            ..first
+        },
+        hddm::RecordPosition {
+            block_start: bytes.len() as u64 + 1,
+            ..first
+        },
+        hddm::RecordPosition {
+            block_offset: 1,
+            ..first
+        },
+        hddm::RecordPosition {
+            block_status: 0x200,
+            ..first
+        },
+    ] {
+        assert!(input.seek_to_record(invalid).is_err());
+        assert_eq!(input.record_position()?, Some(first));
+    }
+    assert!(input.skip_record()?);
+    assert_eq!(
+        input.record_position()?.unwrap().block_start,
+        first.block_start + 8
+    );
+    input.seek_to_record(first)?;
+    assert_eq!(input.read_record::<Hddm>()?, Some(event));
+    Ok(())
+}
+
+#[test]
 fn skips_framed_payload_without_decoding_its_fields() -> HddmResult<()> {
     let event = Hddm { student: None };
     let mut output = HddmStreamWriter::from_writer(Vec::new(), MODEL)?;

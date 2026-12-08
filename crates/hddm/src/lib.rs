@@ -13,14 +13,15 @@ pub mod prelude {
         ChildPlan, Compression, ElementPlan, ElementReader, HddmError, HddmFileReader,
         HddmFileWriter, HddmModel, HddmPrimitiveRead, HddmPrimitiveWrite, HddmRead,
         HddmReadPlanned, HddmReader, HddmResult, HddmSchema, HddmStreamReader, HddmStreamWriter,
-        HddmString, HddmWrite, HddmWriter, Integrity, ModelPlan, build_model_plan, validate_models,
+        HddmString, HddmWrite, HddmWriter, Integrity, ModelPlan, RecordPosition, build_model_plan,
+        validate_models,
     };
 }
 
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write},
     path::Path,
 };
 
@@ -31,7 +32,7 @@ pub use header::HddmModel;
 pub use particles::Particle;
 pub use plan::{ChildPlan, ElementPlan, ModelPlan, build_model_plan, validate_models};
 pub use read::{ElementReader, HddmPrimitiveRead, HddmRead, HddmReadPlanned, HddmReader};
-pub use stream::Integrity;
+pub use stream::{Integrity, RecordPosition};
 pub use string::HddmString;
 pub use write::{HddmPrimitiveWrite, HddmWrite, HddmWriter};
 
@@ -194,6 +195,24 @@ impl<R: BufRead> HddmStreamReader<R> {
         };
         element.ensure_empty()?;
         Ok(value)
+    }
+}
+
+impl<R: BufRead + Seek> HddmStreamReader<R> {
+    /// Return the start of the last record whose frame and checksum were read or skipped.
+    ///
+    /// Returns `None` before consuming a record and after a successful seek.
+    /// A read or skip that reaches EOF leaves the last position available.
+    pub fn record_position(&mut self) -> HddmResult<Option<RecordPosition>> {
+        self.records.record_position()
+    }
+
+    /// Move to a record position saved from the same, unchanged stream.
+    ///
+    /// The next read or skip starts at that record. The three position fields
+    /// can also be taken from the native C++ reader's `streamposition`.
+    pub fn seek_to_record(&mut self, position: RecordPosition) -> HddmResult<()> {
+        self.records.seek_to_record(position)
     }
 }
 
