@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.3.0](https://github.com/denehoffman/hddm-rs/compare/v0.2.2...v0.3.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* validate HDDM files before appending
+* interoperate with native HDDM compression and CRC32
+* bind HDDM writers to the output schema
+* match native HDDM schema evolution
+* preserve HDDM primitive values and validate record frames
+* **codegen:** preserve missing HDDM links and list presence
+
+### Features
+
+* Add buffered HDDM streams and record skipping ([dbb8dfc](https://github.com/denehoffman/hddm-rs/commit/dbb8dfca0c531790aca82a2d59d015efdb9093d9))
+* **io:** Add C++-compatible HDDM record seeking ([eb20ddf](https://github.com/denehoffman/hddm-rs/commit/eb20ddf39f01cc9f8bc01077ede89f058b669db3))
+
+
+### Bug Fixes
+
+* Bind HDDM writers to the output schema ([67331c1](https://github.com/denehoffman/hddm-rs/commit/67331c1b2e0318be57d3c2ffbe20667e4d461d4f))
+* **ci:** Correct the native generator checksum buffer bound ([60438cc](https://github.com/denehoffman/hddm-rs/commit/60438cc239b9bd97f504ae630bdc3908c22dbcf8))
+* **codegen:** Preserve missing HDDM links and list presence ([074e6fe](https://github.com/denehoffman/hddm-rs/commit/074e6fe6d9dbd5b8987cdd78af394d9b90c901b5))
+* Interoperate with native HDDM compression and CRC32 ([cf0568a](https://github.com/denehoffman/hddm-rs/commit/cf0568a90d5db83885c3607381f1635d45c62e0b))
+* Match native HDDM schema evolution ([828d843](https://github.com/denehoffman/hddm-rs/commit/828d8438748d0f361a90cacabcc235c037908a04))
+* Normalize HDDM headers for upstream readers ([42e7463](https://github.com/denehoffman/hddm-rs/commit/42e7463b20dd3e43d00957e88555032d9d07aedb))
+* Preserve HDDM primitive values and validate record frames ([aac75b2](https://github.com/denehoffman/hddm-rs/commit/aac75b26cf7c1cdf068eaac2c541235160a11bb2))
+* Preserve plain HDDM output when compression is unchanged ([ef6b7a7](https://github.com/denehoffman/hddm-rs/commit/ef6b7a7b3636dd127ca62ffe54df0eeb4590baab))
+* Validate HDDM files before appending ([fc8e136](https://github.com/denehoffman/hddm-rs/commit/fc8e13615dff10e0cd08a66a512fb797b71aca1d))
+
+
+### Performance Improvements
+
+* **io:** Accelerate HDDM record encoding and compression ([9172169](https://github.com/denehoffman/hddm-rs/commit/91721699469dde8cfd730964b9ae3522a8c71eb8))
+
+
+### Miscellaneous Chores
+
+* **release:** Prepare HDDM 0.3.0 candidate ([1213d7c](https://github.com/denehoffman/hddm-rs/commit/1213d7cbecbdad328c28d64587cbfd364a929029))
+
 ## [0.2.2](https://github.com/denehoffman/hddm-rs/compare/v0.2.1...v0.2.2) (2026-12-02)
 
 
