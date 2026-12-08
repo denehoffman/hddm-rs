@@ -20,7 +20,7 @@ pub mod prelude {
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     fs::File,
-    io::{BufReader, BufWriter, Write},
+    io::{self, BufReader, BufWriter, Write},
     path::Path,
 };
 
@@ -38,6 +38,7 @@ pub use write::{HddmPrimitiveWrite, HddmWrite, HddmWriter};
 use crate::{
     header::{format_stream_header, read_hddm_header_from_bytes, read_header_streaming},
     read::HddmRecordReader,
+    stream::StreamStatus,
     write::{ElementLayout, HddmRecordWriter},
 };
 
@@ -62,8 +63,14 @@ impl HddmFile {
             Compression::None,
         )
     }
+    /// Validate the existing file and inherit its final compression and integrity settings.
     pub fn append<P: AsRef<Path>>(path: P) -> HddmResult<HddmFileWriter> {
-        HddmFileWriter::new(path, WriteMode::Append, Compression::None)
+        HddmFileWriter::open_append(path.as_ref(), None, None)
+    }
+
+    /// Validate the existing file and check its header against the expected record schema.
+    pub fn append_for<T: HddmSchema>(path: impl AsRef<Path>) -> HddmResult<HddmFileWriter> {
+        HddmFileWriter::open_append(path.as_ref(), Some(T::model()), None)
     }
 }
 
@@ -167,9 +174,13 @@ pub struct HddmFileWriter {
     schema: HddmModel,
     layout: ElementLayout,
     accepted_models: HashSet<usize>,
+    appending: bool,
 }
 pub enum WriteMode {
-    Create { model: String },
+    Create {
+        model: String,
+    },
+    /// Append with the compression already active at the end of the file.
     Append,
 }
 
@@ -179,30 +190,90 @@ impl HddmFileWriter {
         mode: WriteMode,
         compression: Compression,
     ) -> HddmResult<Self> {
-        let (raw, schema, layout) = match mode {
-            WriteMode::Create { model } => {
-                let header = format_stream_header(&model)?;
-                let (schema, _) = read_hddm_header_from_bytes(model.as_bytes())?;
-                let layout = Self::record_layout(&schema)?;
-                let mut raw = BufWriter::new(File::create(path)?);
-                raw.write_all(header.as_bytes())?;
-                (raw, schema, layout)
-            }
-            WriteMode::Append => {
-                let file = File::options().read(true).append(true).open(path)?;
-                let (schema, _) = read_header_streaming(&mut BufReader::new(&file))?;
-                let layout = Self::record_layout(&schema)?;
-                (BufWriter::new(file), schema, layout)
-            }
+        let WriteMode::Create { model } = mode else {
+            return Self::open_append(path.as_ref(), None, Some(compression));
         };
-        let mut records = HddmRecordWriter::new(raw);
-        records.switch_compression(compression)?;
-        Ok(Self {
-            records,
+        let header = format_stream_header(&model)?;
+        let (schema, _) = read_hddm_header_from_bytes(model.as_bytes())?;
+        let layout = Self::record_layout(&schema)?;
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        lock_output_file(&file)?;
+        file.set_len(0)?;
+        let mut raw = BufWriter::new(file);
+        raw.write_all(header.as_bytes())?;
+        let mut writer = Self::from_output(raw, schema, layout, None);
+        writer.set_compression(compression)?;
+        Ok(writer)
+    }
+
+    fn open_append(
+        path: &Path,
+        expected_schema: Option<&HddmModel>,
+        expected_compression: Option<Compression>,
+    ) -> HddmResult<Self> {
+        let file = File::options().read(true).append(true).open(path)?;
+        lock_output_file(&file)?;
+        let mut input = BufReader::new(&file);
+        let (schema, header) = read_header_streaming(&mut input)?;
+        // The C++ reader locates the binary stream by reading this exact line.
+        if !header.ends_with("\n</HDDM>\n") {
+            return Err(HddmError::FormatError(
+                "append requires the HDDM closing tag on its own LF-terminated line".into(),
+            ));
+        }
+        if schema
+            .class_name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        {
+            return Err(HddmError::FormatError("missing HDDM class name".into()));
+        }
+        if expected_schema.is_some_and(|expected| expected != &schema) {
+            return Err(HddmError::FormatError(
+                "existing file does not match the requested HDDM schema".into(),
+            ));
+        }
+        let layout = Self::record_layout(&schema)?;
+        let mut records = HddmRecordReader::new(input);
+        let mut payload = Vec::new();
+        while records.read_append_payload(&mut payload)? {
+            // Native C++ streams can contain length-delimited strings with NUL bytes.
+            layout.validate(&payload, true)?;
+        }
+        let status = records.status();
+        if let Some(expected) = expected_compression
+            && expected != status.compression
+        {
+            return Err(HddmError::FormatError(format!(
+                "requested HDDM append compression {expected:?} does not match the file's {:?} mode",
+                status.compression,
+            )));
+        }
+        Ok(Self::from_output(
+            BufWriter::new(file),
+            schema,
+            layout,
+            Some(status),
+        ))
+    }
+
+    fn from_output(
+        raw: BufWriter<File>,
+        schema: HddmModel,
+        layout: ElementLayout,
+        resume: Option<StreamStatus>,
+    ) -> Self {
+        Self {
+            records: HddmRecordWriter::new(raw, resume.unwrap_or_default()),
             schema,
             layout,
             accepted_models: HashSet::new(),
-        })
+            appending: resume.is_some(),
+        }
     }
 
     fn record_layout(schema: &HddmModel) -> HddmResult<ElementLayout> {
@@ -248,6 +319,14 @@ impl HddmFileWriter {
     /// Changes compression for subsequent records. Re-selecting the current mode has no effect.
     /// Use a new file to return to plain output when exchanging files with the original C++ bindings.
     pub fn set_compression(&mut self, compression: Compression) -> HddmResult<()> {
+        if self.appending
+            && self.records.compression() != Compression::None
+            && compression == Compression::None
+        {
+            return Err(HddmError::FormatError(
+                "cannot switch an appended HDDM stream from compressed to plain output".into(),
+            ));
+        }
         self.records.switch_compression(compression)
     }
 
@@ -266,10 +345,21 @@ impl HddmFileWriter {
         self.records.flush()
     }
 
-    /// Flush buffered bytes and report any output error.
-    pub fn finish(&mut self) -> HddmResult<()> {
+    /// Flush buffered bytes, close the file, and report any output error.
+    pub fn finish(mut self) -> HddmResult<()> {
         self.records.flush()
     }
+}
+
+fn lock_output_file(file: &File) -> HddmResult<()> {
+    fs4::FileExt::try_lock(file).map_err(|error| match error {
+        fs4::TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "HDDM file is already open for writing",
+        ),
+        fs4::TryLockError::Error(error) => error,
+    })?;
+    Ok(())
 }
 
 /// The schema and wire order implemented by a root record type.
@@ -322,14 +412,12 @@ mod tests {
     fn finish_reports_write_failure_without_panicking_on_drop() -> HddmResult<()> {
         let path = tempfile::NamedTempFile::new()?;
         let mut writer = HddmFile::create(path.path(), "<HDDM class='x'></HDDM>")?;
-        writer.records = HddmRecordWriter::new(BufWriter::new(File::open(path.path())?));
+        writer.records = HddmRecordWriter::new(
+            BufWriter::new(File::open(path.path())?),
+            StreamStatus::default(),
+        );
         writer.set_compression(Compression::Zlib)?;
         assert!(matches!(writer.finish(), Err(HddmError::IoError(_))));
-        assert!(matches!(
-            writer.set_compression(Compression::None),
-            Err(HddmError::IoError(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
-        ));
-        drop(writer);
         Ok(())
     }
 }

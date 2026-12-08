@@ -268,6 +268,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs4"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a"
+dependencies = [
+ "rustix",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -325,10 +335,11 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hddm"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bzip2",
  "flate2",
+ "fs4",
  "hddm-derive",
  "quick-xml",
  "tempfile",
@@ -337,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "hddm-derive"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -346,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "hddm-rs"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",

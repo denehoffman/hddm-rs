@@ -75,6 +75,12 @@ file.write_record(&event)?;
 file.finish()?;
 ```
 
+### Appending to a file
+
+Use the generated `append` helper or `HddmFile::append_for::<MyType>(path)` to check the existing header against a record type. `HddmFile::append(path)` uses the schema in the existing header. Append scans the records and verifies framing and any CRC32 checksums before returning a writer. New records inherit the compression and integrity settings at the end of the file.
+
+Rust writers take an exclusive file lock. Call `finish()` to flush the data, close the file, and release the lock before reopening it for append.
+
 ### Reading a file
 
 ```rust

@@ -66,7 +66,7 @@ pub fn generate_rust(model: &HddmModel, model_text: &str) -> anyhow::Result<Stri
         }
         #[allow(dead_code)]
         pub fn append<P: AsRef<std::path::Path>>(path: P) -> ::hddm::HddmResult<::hddm::HddmFileWriter> {
-            ::hddm::HddmFile::append(path)
+            ::hddm::HddmFile::append_for::<Root>(path)
         }
 
         impl ::hddm::HddmSchema for #root_ident {

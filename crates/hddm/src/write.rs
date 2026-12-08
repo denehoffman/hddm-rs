@@ -201,14 +201,19 @@ pub struct HddmRecordWriter<W: Write> {
     record_writer: HddmWriter<Vec<u8>>,
 }
 impl<W: Write> HddmRecordWriter<W> {
-    pub fn new(raw: W) -> Self {
+    pub fn new(raw: W, status: StreamStatus) -> Self {
         Self {
             raw,
-            status: StreamStatus::default(),
+            status,
             failed: false,
             record_writer: HddmWriter::new(Vec::new()),
         }
     }
+
+    pub(crate) fn compression(&self) -> Compression {
+        self.status.compression
+    }
+
     pub(crate) fn allow_cpp_strings(&mut self) {
         self.record_writer.xdr.allow_embedded_nul = true;
     }

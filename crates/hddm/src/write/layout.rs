@@ -37,7 +37,7 @@ impl ElementLayout {
         }
     }
 
-    pub(super) fn validate(&self, mut input: &[u8], allow_embedded_nul: bool) -> HddmResult<()> {
+    pub(crate) fn validate(&self, mut input: &[u8], allow_embedded_nul: bool) -> HddmResult<()> {
         let count = if self.repeated {
             usize::try_from(self.read_word(&mut input)? as i32)
                 .map_err(|_| self.invalid("negative list count"))?
@@ -102,6 +102,6 @@ impl ElementLayout {
     }
 
     fn invalid(&self, reason: &str) -> HddmError {
-        HddmError::FormatError(format!("HDDM output element `{}`: {reason}", self.name))
+        HddmError::FormatError(format!("HDDM element `{}`: {reason}", self.name))
     }
 }

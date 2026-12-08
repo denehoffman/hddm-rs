@@ -23,18 +23,55 @@ impl<R: BufRead> HddmRecordReader<R> {
         }
     }
 
+    pub(crate) fn status(&self) -> StreamStatus {
+        self.status
+    }
+
     pub fn next_record_payload(&mut self) -> HddmResult<Option<Vec<u8>>> {
+        let mut payload = Vec::new();
+        Ok(self
+            .read_record_payload(&mut payload, false)?
+            .then_some(payload))
+    }
+
+    pub(crate) fn read_append_payload(&mut self, payload: &mut Vec<u8>) -> HddmResult<bool> {
+        self.read_record_payload(payload, true)
+    }
+
+    fn read_record_payload(
+        &mut self,
+        payload: &mut Vec<u8>,
+        validating_append: bool,
+    ) -> HddmResult<bool> {
+        payload.clear();
         loop {
             let Some(size_bytes) = self.next_record_size()? else {
-                return Ok(None);
+                return Ok(false);
             };
             let size = i32::from_be_bytes(size_bytes);
             match size {
-                0 => continue,
+                0 => {
+                    if validating_append && self.status == StreamStatus::default() {
+                        // The C reader stops here and would miss records added after it.
+                        return Err(HddmError::FormatError(
+                            "cannot append after a zero-length plain record".into(),
+                        ));
+                    }
+                    continue;
+                }
                 STATUS_MARKER => {
                     let mut body = [0; 12];
                     self.read_decoded_exact(&mut body)?;
-                    self.apply_status(StreamStatus::read_token_body(body)?)?;
+                    let status = StreamStatus::read_token_body(body)?;
+                    if validating_append
+                        && self.status.compression != Compression::None
+                        && status.compression == Compression::None
+                    {
+                        return Err(HddmError::FormatError(
+                            "cannot append to a stream that returned from compressed to plain output".into(),
+                        ));
+                    }
+                    self.apply_status(status)?;
                 }
                 size if size < 0 || size % 4 != 0 => {
                     return Err(HddmError::FormatError(format!(
@@ -42,14 +79,19 @@ impl<R: BufRead> HddmRecordReader<R> {
                     )));
                 }
                 size => {
-                    let mut payload = vec![0; size as usize];
-                    self.read_decoded_exact(&mut payload)?;
+                    let size = size as usize;
+                    // Grow as bytes arrive so a truncated record cannot force a large allocation.
+                    while payload.len() < size {
+                        let start = payload.len();
+                        payload.resize(size.min(start + 64 * 1024), 0);
+                        self.read_decoded_exact(&mut payload[start..])?;
+                    }
                     if self.status.integrity == Integrity::Crc32 {
                         let mut trailer = [0; 4];
                         self.read_decoded_exact(&mut trailer)?;
                         let mut crc = Crc::new();
                         crc.update(&size_bytes);
-                        crc.update(&payload);
+                        crc.update(payload);
                         let recorded = u32::from_be_bytes(trailer);
                         if crc.sum() != recorded {
                             return Err(HddmError::FormatError(format!(
@@ -58,7 +100,7 @@ impl<R: BufRead> HddmRecordReader<R> {
                             )));
                         }
                     }
-                    return Ok(Some(payload));
+                    return Ok(true);
                 }
             }
         }

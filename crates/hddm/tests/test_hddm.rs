@@ -206,14 +206,147 @@ fn append_writer_checks_the_existing_header_before_writing_records() -> HddmResu
         output.write_record(&HddmExtra { student: None }),
         Err(HddmError::FormatError(_))
     ));
-    output.flush()?;
+    output.finish()?;
     assert_eq!(fs::read(path.path())?, before);
+    let mut output = HddmFile::append(path.path())?;
     output.write_record(&record)?;
     output.finish()?;
 
     let mut input = HddmFile::open(path.path())?;
     let records: HddmResult<Vec<_>> = input.records::<Hddm>()?.collect();
     assert_eq!(records?, [Hddm { student: None }, record]);
+    Ok(())
+}
+
+#[test]
+fn append_inherits_the_mode_at_the_end_of_the_file() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let events = generate_events();
+    let mut output = HddmFile::create(path.path(), MODEL)?.with_compression(Compression::Zlib)?;
+    output.write_record(&events[0])?;
+    output.set_compression(Compression::Bzip2)?;
+    output.set_integrity(Integrity::Crc32)?;
+    output.finish()?;
+    let before = fs::read(path.path())?;
+
+    let mut output = HddmFile::append(path.path())?;
+    output.write_record(&events[1])?;
+    output.finish()?;
+    assert!(fs::read(path.path())?.starts_with(&before));
+
+    let mut input = HddmFile::open(path.path())?;
+    assert_eq!(
+        input.records::<Hddm>()?.collect::<HddmResult<Vec<_>>>()?,
+        events
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_append_keeps_invalid_files_byte_for_byte() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let record = Hddm { student: None };
+    let mut output = HddmFile::create(path.path(), MODEL)?.with_integrity(Integrity::Crc32)?;
+    output.write_record(&record)?;
+    output.finish()?;
+    let mut invalid_crc = fs::read(path.path())?;
+    let truncated_crc = invalid_crc[..invalid_crc.len() - 1].to_vec();
+    *invalid_crc.last_mut().unwrap() ^= 1;
+
+    let mut output = HddmFile::create(path.path(), MODEL)?.with_compression(Compression::Zlib)?;
+    output.write_record(&record)?;
+    output.finish()?;
+    let mut truncated_block = fs::read(path.path())?;
+    truncated_block.pop();
+
+    let mut output = HddmFile::create(path.path(), MODEL)?.with_compression(Compression::Zlib)?;
+    output.write_record(&record)?;
+    output.set_compression(Compression::None)?;
+    output.write_record(&record)?;
+    output.finish()?;
+    let returned_to_plain = fs::read(path.path())?;
+
+    for invalid in [
+        b"<HDDM class=\"x\">\n".to_vec(),
+        b"<HDDM class=\"x\"></HDDM>".to_vec(),
+        b"<HDDM class=\"x\"></HDDM>\n".to_vec(),
+        b"<HDDM class=\"x\">\r\n</HDDM>\r\n".to_vec(),
+        b"<HDDM>\n</HDDM>\n".to_vec(),
+        [MODEL.as_bytes(), &[0, 0]].concat(),
+        [MODEL.as_bytes(), &0i32.to_be_bytes()].concat(),
+        [MODEL.as_bytes(), &4i32.to_be_bytes()].concat(),
+        [MODEL.as_bytes(), &(i32::MAX - 3).to_be_bytes()].concat(),
+        [MODEL.as_bytes(), &4i32.to_be_bytes(), &4i32.to_be_bytes()].concat(),
+        [
+            MODEL.as_bytes(),
+            &1i32.to_be_bytes(),
+            &8i32.to_be_bytes(),
+            &0i32.to_be_bytes(),
+            &0x30i32.to_be_bytes(),
+        ]
+        .concat(),
+        invalid_crc,
+        truncated_crc,
+        truncated_block,
+        returned_to_plain,
+    ] {
+        fs::write(path.path(), &invalid)?;
+        assert!(HddmFile::append(path.path()).is_err());
+        assert_eq!(fs::read(path.path())?, invalid);
+    }
+    Ok(())
+}
+
+#[test]
+fn append_can_require_an_exact_schema_and_compression_mode() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let mut output = HddmFile::create(path.path(), MODEL)?.with_compression(Compression::Zlib)?;
+    output.set_integrity(Integrity::Crc32)?;
+    output.finish()?;
+    let before = fs::read(path.path())?;
+
+    assert!(matches!(
+        HddmFile::append_for::<HddmExtra>(path.path()),
+        Err(HddmError::FormatError(_))
+    ));
+    assert!(matches!(
+        hddm::HddmFileWriter::new(path.path(), hddm::WriteMode::Append, Compression::Bzip2),
+        Err(HddmError::FormatError(_))
+    ));
+    assert_eq!(fs::read(path.path())?, before);
+
+    let mut output =
+        hddm::HddmFileWriter::new(path.path(), hddm::WriteMode::Append, Compression::Zlib)?;
+    assert!(matches!(
+        output.set_compression(Compression::None),
+        Err(HddmError::FormatError(_))
+    ));
+    output.write_record(&Hddm { student: None })?;
+    output.finish()?;
+    let mut input = HddmFile::open(path.path())?;
+    assert_eq!(input.read_record::<Hddm>()?, Some(Hddm { student: None }));
+    assert!(input.read_record::<Hddm>()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn append_and_create_cannot_change_a_file_with_an_active_writer() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    HddmFile::create(path.path(), MODEL)?.finish()?;
+    let before = fs::read(path.path())?;
+
+    let output = HddmFile::append_for::<Hddm>(path.path())?;
+    for result in [
+        HddmFile::append(path.path()),
+        HddmFile::create(path.path(), MODEL),
+    ] {
+        assert!(
+            matches!(result, Err(HddmError::IoError(error)) if error.kind() == ErrorKind::WouldBlock)
+        );
+    }
+    output.finish()?;
+    assert_eq!(fs::read(path.path())?, before);
+    HddmFile::append_for::<Hddm>(path.path())?.finish()?;
     Ok(())
 }
 

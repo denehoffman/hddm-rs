@@ -16,6 +16,7 @@ anyhow = "1.0.105"
 bzip2 = "0.6.1"
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
+fs4 = "1.1.0"
 heck = "0.5.0"
 indexmap = "2.14.2"
 prettyplease = "0.3.0"

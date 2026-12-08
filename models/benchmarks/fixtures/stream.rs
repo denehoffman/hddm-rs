@@ -8,8 +8,9 @@ mod model {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().collect();
-    let [_, source, destination, changes @ ..] = args.as_slice() else {
-        return Err("Usage: worker INPUT OUTPUT [RECORD FLAGS]...".into());
+    let append = args.get(1).is_some_and(|arg| arg == "--append");
+    let [source, destination, changes @ ..] = &args[1 + usize::from(append)..] else {
+        return Err("Usage: worker [--append] INPUT OUTPUT [RECORD FLAGS]...".into());
     };
     if changes.len() % 2 != 0 {
         return Err("Each record index needs stream flags".into());
@@ -30,7 +31,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect::<Result<_, _>>()?;
     let mut schedule = schedule.into_iter().peekable();
     let mut input = model::open(source)?;
-    let mut output = model::create(destination)?;
+    let mut output = if append {
+        model::append(destination)?
+    } else {
+        model::create(destination)?
+    };
     let mut count = 0;
     for record in input.records::<model::Root>()? {
         if let Some(&(index, flags)) = schedule.peek()

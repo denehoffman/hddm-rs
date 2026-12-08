@@ -71,7 +71,7 @@ def check_cpp_exchange(directory, c, cpp, rust, rust_output):
                "simple1: Rust wrote, C++ decoded", CHECK_RECORDS)
 
 
-def check_stream_exchange(source, build, tools, directory, plain_writer):
+def check_stream_exchange(source, build, tools, directory, c, plain_writer):
     case = directory / "streams"
     case.mkdir()
     plain = case / "plain.hddm"
@@ -105,6 +105,40 @@ def check_stream_exchange(source, build, tools, directory, plain_writer):
 
     check_split_compressed_records(case, plain, cpp, rust)
     check_corrupt_crc(case, plain, cpp, rust)
+    check_native_appends(case, plain, c, cpp, rust, schedules)
+
+
+def check_native_appends(directory, plain, c, cpp, rust, schedules):
+    extra_count = 3
+    extra = directory / "append-records.hddm"
+    run_build([c, "write", extra, str(extra_count)])
+    _, extra_records = stream_bytes(extra)
+    header, original_records = stream_bytes(plain)
+    expected = directory / "expected-append.hddm"
+    expected.write_bytes(header + original_records + extra_records)
+
+    def append_and_check(name, existing, command, count, expected, flags=()):
+        appended = directory / f"{name}-appended.hddm"
+        prefix = existing.read_bytes()
+        appended.write_bytes(prefix)
+        run_copy([rust, "--append"], extra, appended, f"{name}: Rust appended", extra_count, ())
+        if not appended.read_bytes().startswith(prefix):
+            raise RuntimeError(f"{name}: Rust changed bytes already in the file")
+        check_copy(command, appended, directory / f"{name}-append-decoded.hddm",
+                   f"{name}: native reader decoded the Rust append", count + extra_count,
+                   expected=expected, arguments=flags)
+
+    empty = directory / "append-empty-C.hddm"
+    run_build([c, "write-empty", empty])
+    append_and_check("header-only C", empty, [c, "copy"], 0, extra)
+    plain_c = directory / "append-plain-C.hddm"
+    run_build([c, "write", plain_c, str(STREAM_RECORDS)])
+    append_and_check("plain C", plain_c, [c, "copy"], STREAM_RECORDS, expected)
+    append_and_check("plain C++", plain, [cpp], STREAM_RECORDS, expected, ("--expect",))
+    for name, schedule in schedules.items():
+        existing = directory / f"{name}-C++.hddm"
+        append_and_check(name, existing, [cpp], STREAM_RECORDS, expected,
+                         ("--expect", *stream_arguments(schedule)))
 
 
 def write_stream(producer, source, destination, records, schedule, description):
@@ -349,17 +383,16 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="hddm-c-interop-") as scratch:
         directory = Path(scratch)
-        generators = [] if args.fixture == "streams" else ["hddm-c"]
-        if args.fixture is None or args.fixture in CPP_OUTPUT_MODELS or args.fixture == "evolution":
-            generators.append("hddm-cpp")
-        if args.fixture == "streams":
+        generators = ["hddm-c"]
+        if args.fixture is None or args.fixture in CPP_OUTPUT_MODELS | {"evolution", "streams"}:
             generators.append("hddm-cpp")
         print(f"Building Rust bindings and upstream {' and '.join(generators)}", flush=True)
         build = build_reference_tools(source, directory, *generators)
         tools = build_rust_tools(directory)
         if args.fixture == "streams":
+            c = build_c_worker(source, build, directory)
             cpp = build_cpp_worker(source, build, directory)
-            check_stream_exchange(source, build, tools, directory, cpp)
+            check_stream_exchange(source, build, tools, directory, c, cpp)
             return
         if args.fixture == "evolution":
             check_schema_evolution(source, build, tools, directory)
@@ -382,7 +415,7 @@ def main():
             check_model(source, build, tools, directory, MODEL.parent / f"{name}.hddm", model_class)
         check_bounded_lists(source, build, tools, directory)
         check_schema_evolution(source, build, tools, directory)
-        check_stream_exchange(source, build, tools, directory, cpp)
+        check_stream_exchange(source, build, tools, directory, c, cpp)
 
 
 if __name__ == "__main__":
