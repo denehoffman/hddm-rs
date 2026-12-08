@@ -159,37 +159,13 @@ fn expand_hddm_read(input: DeriveInput) -> proc_macro2::TokenStream {
     let planned_initializers = fields.named.iter().map(|field| {
         let ident = field.ident.as_ref().unwrap();
         match field_kind(field) {
-            FieldKind::Attr
-            | FieldKind::OptionalLink
-            | FieldKind::OptionalList
-            | FieldKind::RequiredLink => {
+            FieldKind::Attr => {
+                quote! { let #ident = ::hddm::HddmPrimitiveRead::read_primitive(__hddm_reader)?; }
+            }
+            FieldKind::OptionalLink | FieldKind::OptionalList | FieldKind::RequiredLink => {
                 quote! { let mut #ident = None; }
             }
             FieldKind::List => quote! { let mut #ident = Vec::new(); },
-        }
-    });
-    let planned_attributes: Vec<_> = fields
-        .named
-        .iter()
-        .filter(|field| matches!(field_kind(field), FieldKind::Attr))
-        .enumerate()
-        .map(|(index, field)| {
-            let ident = field.ident.as_ref().unwrap();
-            quote! {
-                #index => {
-                    #ident = Some(::hddm::HddmPrimitiveRead::read_primitive(__hddm_reader)?);
-                }
-            }
-        })
-        .collect();
-    let read_planned_attributes = (!planned_attributes.is_empty()).then(|| quote! {
-        for &__hddm_attribute in &__hddm_plan.attribute_order {
-            match __hddm_attribute {
-                #(#planned_attributes)*
-                _ => {
-                    return Err(::hddm::HddmError::FormatError(format!("unexpected HDDM attribute index {}", __hddm_attribute)));
-                }
-            }
         }
     });
     let mut child_index = 0usize;
@@ -254,12 +230,6 @@ fn expand_hddm_read(input: DeriveInput) -> proc_macro2::TokenStream {
     let field_names = fields.named.iter().map(|field| {
         let ident = field.ident.as_ref().unwrap();
         match field_kind(field) {
-            FieldKind::Attr => quote! {
-                #ident: #ident.ok_or_else(|| {
-                    ::hddm::HddmError::FormatError(
-                        concat!("missing HDDM attribute `", stringify!(#ident), "`").to_string())
-                })?
-            },
             FieldKind::RequiredLink => quote! {
                 #ident: #ident.ok_or_else(|| {
                     ::hddm::HddmError::FormatError(
@@ -286,7 +256,6 @@ fn expand_hddm_read(input: DeriveInput) -> proc_macro2::TokenStream {
                 __hddm_plan: &::hddm::ElementPlan,
             ) -> ::hddm::HddmResult<Self> {
                 #(#planned_initializers)*
-                #read_planned_attributes
 
                 for __hddm_child in &__hddm_plan.children {
                     match __hddm_child {

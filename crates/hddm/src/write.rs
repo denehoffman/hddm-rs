@@ -1,11 +1,10 @@
 use std::io::{self, Write};
 
 use bzip2::{Compression as BzCompression, write::BzEncoder};
-use flate2::{Compression as FlateCompression, write::ZlibEncoder};
+use flate2::{Compression as FlateCompression, Crc, write::ZlibEncoder};
 
 use crate::{
-    Compression, HddmError, HddmResult, HddmString, K_BZ2_COMPRESSION, K_NO_COMPRESSION,
-    K_Z_COMPRESSION, xdr::XdrWriter,
+    Compression, HddmError, HddmResult, HddmString, Integrity, stream::StreamStatus, xdr::XdrWriter,
 };
 
 mod layout;
@@ -197,7 +196,7 @@ impl HddmPrimitiveWrite for HddmString {
 
 pub struct HddmRecordWriter<W: Write> {
     raw: W,
-    compression: Compression,
+    status: StreamStatus,
     failed: bool,
     record_writer: HddmWriter<Vec<u8>>,
 }
@@ -205,7 +204,7 @@ impl<W: Write> HddmRecordWriter<W> {
     pub fn new(raw: W) -> Self {
         Self {
             raw,
-            compression: Compression::None,
+            status: StreamStatus::default(),
             failed: false,
             record_writer: HddmWriter::new(Vec::new()),
         }
@@ -215,12 +214,28 @@ impl<W: Write> HddmRecordWriter<W> {
     }
 
     pub fn switch_compression(&mut self, compression: Compression) -> HddmResult<()> {
+        self.switch_status(StreamStatus {
+            compression,
+            ..self.status
+        })
+    }
+
+    pub fn switch_integrity(&mut self, integrity: Integrity) -> HddmResult<()> {
+        self.switch_status(StreamStatus {
+            integrity,
+            ..self.status
+        })
+    }
+
+    fn switch_status(&mut self, status: StreamStatus) -> HddmResult<()> {
         self.check_writable()?;
-        if compression == self.compression {
+        if status == self.status {
             return Ok(());
         }
-        self.write_status_token(compression)?;
-        self.compression = compression;
+        // A status word is carried by the active codec, just like a record.
+        let result = write_stream_bytes(&mut self.raw, self.status.compression, &status.token());
+        self.check_output(result)?;
+        self.status = status;
         Ok(())
     }
     pub fn write_record<T: HddmWrite>(
@@ -231,7 +246,7 @@ impl<W: Write> HddmRecordWriter<W> {
         self.check_writable()?;
         self.record_writer.xdr.inner.clear();
         record.write_hddm(&mut self.record_writer)?;
-        let bytes = &self.record_writer.xdr.inner;
+        let bytes = &mut self.record_writer.xdr.inner;
         // The upstream C reader adds the size word to the payload length in a signed int.
         let frame_size = wire_size(bytes.len(), "record frame")?;
         let valid_frame = bytes.first_chunk().is_some_and(|prefix| {
@@ -244,29 +259,18 @@ impl<W: Write> HddmRecordWriter<W> {
             ));
         }
         layout.validate(&bytes[4..], self.record_writer.xdr.allow_embedded_nul)?;
-        let result = match self.compression {
-            Compression::None => self.raw.write_all(bytes),
-            compression => self.raw.write_all(&compress_record(bytes, compression)?),
-        };
-        self.check_io(result)
+        if self.status.integrity == Integrity::Crc32 {
+            let mut crc = Crc::new();
+            crc.update(bytes);
+            bytes.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+        let result = write_stream_bytes(&mut self.raw, self.status.compression, bytes);
+        self.check_output(result)
     }
     pub fn flush(&mut self) -> HddmResult<()> {
         self.check_writable()?;
-        let result = self.raw.flush();
-        self.check_io(result)
-    }
-    fn write_status_token(&mut self, compression: Compression) -> HddmResult<()> {
-        let status_bits: i32 = match compression {
-            Compression::None => K_NO_COMPRESSION,
-            Compression::Zlib => K_Z_COMPRESSION,
-            Compression::Bzip2 => K_BZ2_COMPRESSION,
-        };
-        let mut token = [0; 16];
-        token[3] = 1;
-        token[7] = 8;
-        token[12..].copy_from_slice(&status_bits.to_be_bytes());
-        let result = self.raw.write_all(&token);
-        self.check_io(result)
+        let result = self.raw.flush().map_err(Into::into);
+        self.check_output(result)
     }
 
     fn check_writable(&self) -> HddmResult<()> {
@@ -278,13 +282,30 @@ impl<W: Write> HddmRecordWriter<W> {
         Ok(())
     }
 
-    fn check_io(&mut self, result: io::Result<()>) -> HddmResult<()> {
+    fn check_output(&mut self, result: HddmResult<()>) -> HddmResult<()> {
         self.failed = result.is_err();
-        Ok(result?)
+        result
     }
 }
 
-fn compress_record(bytes: &[u8], compression: Compression) -> HddmResult<Vec<u8>> {
+fn write_stream_bytes<W: Write>(
+    raw: &mut W,
+    compression: Compression,
+    bytes: &[u8],
+) -> HddmResult<()> {
+    if compression == Compression::None {
+        raw.write_all(bytes)?;
+    } else {
+        // Keep each member well within the original xstream input buffer, even
+        // for large records whose data grows slightly after compression.
+        for chunk in bytes.chunks(256 * 1024) {
+            raw.write_all(&compress_block(chunk, compression)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn compress_block(bytes: &[u8], compression: Compression) -> HddmResult<Vec<u8>> {
     let prefix = vec![0; 4];
     let mut block = match compression {
         Compression::Zlib => {

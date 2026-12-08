@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import argparse
+import bz2
 from pathlib import Path
 from struct import pack, unpack_from
 import sys
 import tempfile
+import zlib
 
 from run import (BENCH, CHECK_RECORDS, DEFAULT_REFERENCES, MODEL, build_c_worker, build_cpp_worker,
                  build_reference_tools, build_rust_tools, build_rust_worker, payload, run_build)
@@ -17,10 +19,11 @@ MODELS = {
     "test1": "v",
 }
 CPP_OUTPUT_MODELS = {"sample_mc", "sample_s", "test1", "bounded-lists"}
+STREAM_RECORDS = 4097
 
 
-def run_copy(command, source, copy, description, records, ignored):
-    report = run_build([*command, source, copy]).strip().splitlines()
+def run_copy(command, source, copy, description, records, ignored, arguments=()):
+    report = run_build([*command, source, copy, *arguments]).strip().splitlines()
     count = report[-1] if report else ""
     if count != str(records):
         raise RuntimeError(f"{description} {count!r}, expected {records} records")
@@ -31,8 +34,8 @@ def run_copy(command, source, copy, description, records, ignored):
         raise RuntimeError(f"{description} with unexpected diagnostics\n{diagnostics}")
 
 
-def check_copy(command, source, copy, description, records, *, expected=None, ignored=()):
-    run_copy(command, source, copy, description, records, ignored)
+def check_copy(command, source, copy, description, records, *, expected=None, ignored=(), arguments=()):
+    run_copy(command, source, copy, description, records, ignored, arguments)
     if payload(copy) != payload(source if expected is None else expected):
         raise RuntimeError(f"{description}, but re-encoding did not match the expected payload")
     print(f"{description} {records} records with matching payloads", flush=True)
@@ -68,6 +71,108 @@ def check_cpp_exchange(directory, c, cpp, rust, rust_output):
                "simple1: Rust wrote, C++ decoded", CHECK_RECORDS)
 
 
+def check_stream_exchange(source, build, tools, directory, plain_writer):
+    case = directory / "streams"
+    case.mkdir()
+    plain = case / "plain.hddm"
+    run_build([plain_writer, "write", plain, str(STREAM_RECORDS)])
+    cpp = build_cpp_worker(source, build, case, MODEL, "a", FIXTURES / "stream.cpp", optimization="-O0")
+    rust = build_rust_worker(tools, case, MODEL, FIXTURES / "stream.rs")
+    schedules = {
+        "zlib": [(0, 0x10)],
+        "bzip2": [(0, 0x20)],
+        "crc32": [(0, 1)],
+        "zlib-crc32": [(0, 0x11)],
+        "bzip2-crc32": [(0, 0x21)],
+        "compression-switches": [(64, 0x10), (512, 0x20), (2048, 0x10)],
+        "integrity-switches": [(0, 0x20), (64, 0x21), (512, 0x20), (2048, 0x21)],
+        "combined-switches": [(0, 0x11), (64, 0x21), (512, 0x10), (2048, 0x11)],
+    }
+    for name, schedule in schedules.items():
+        for writer, reader, producer, consumer in (("C++", "Rust", cpp, rust), ("Rust", "C++", rust, cpp)):
+            encoded = case / f"{name}-{writer}.hddm"
+            write_stream(producer, plain, encoded, STREAM_RECORDS, schedule, f"{name}: {writer} wrote")
+            first_index, first_flags = schedule[0]
+            if first_index == 0:
+                compression = first_flags & 0xf0
+                expected_status = compression | 0x100 if compression else first_flags
+                if not stream_bytes(encoded)[1].startswith(pack(">IIII", 1, 8, 0, expected_status)):
+                    raise RuntimeError(f"{name}: {writer} omitted the expected initial status token")
+            verify_flags = ("--expect", *stream_arguments(schedule)) if reader == "C++" else ()
+            check_copy([consumer], encoded, case / f"{name}-{reader}-decoded.hddm",
+                       f"{name}: {writer} wrote, {reader} decoded", STREAM_RECORDS,
+                       expected=plain, arguments=verify_flags)
+
+    check_split_compressed_records(case, plain, cpp, rust)
+    check_corrupt_crc(case, plain, cpp, rust)
+
+
+def write_stream(producer, source, destination, records, schedule, description):
+    report = run_build([producer, source, destination, *stream_arguments(schedule)]).strip()
+    if report != str(records):
+        raise RuntimeError(f"{description} {report!r}, expected {records} records")
+
+
+def stream_arguments(schedule):
+    return [str(value) for change in schedule for value in change]
+
+
+def stream_bytes(path):
+    terminator = b"</HDDM>\n"
+    header, binary = path.read_bytes().split(terminator, 1)
+    return header + terminator, binary
+
+
+def check_split_compressed_records(directory, plain, cpp, rust):
+    header, records = stream_bytes(plain)
+    framed = bytearray()
+    offset = 0
+    while offset < len(records):
+        end = offset + 4 + unpack_from(">I", records, offset)[0]
+        record = records[offset:end]
+        framed.extend(record)
+        framed.extend(pack(">I", zlib.crc32(record)))
+        offset = end
+    first_crc = 4 + unpack_from(">I", records)[0]
+    # Separate the first length, record body, and CRC32 across different members.
+    boundaries = (0, 2, 20, first_crc + 2, len(framed))
+    for name, encode, status in (("zlib", zlib.compress, 0x111), ("bzip2", bz2.compress, 0x121)):
+        stream = bytearray(pack(">IIII", 1, 8, 0, status))
+        for start, end in zip(boundaries, boundaries[1:]):
+            block = encode(framed[start:end])
+            stream.extend(pack(">I", len(block)))
+            stream.extend(block)
+        source = directory / f"split-records-{name}.hddm"
+        source.write_bytes(header + stream)
+        for label, worker in (("C++", cpp), ("Rust", rust)):
+            check_copy([worker], source, directory / f"split-{name}-{label}.hddm",
+                       f"{name}: {label} decoded records split across blocks", STREAM_RECORDS, expected=plain)
+
+
+def check_corrupt_crc(directory, plain, cpp, rust):
+    header, data = stream_bytes(directory / "crc32-C++.hddm")
+    crc_offset = 20 + unpack_from(">I", data, 16)[0]
+    binary = bytearray(data)
+    if unpack_from(">I", binary, crc_offset)[0] != zlib.crc32(binary[16:crc_offset]):
+        raise RuntimeError("C++ CRC32 does not cover the expected record frame")
+    binary[crc_offset] ^= 1
+    source = directory / "bad-crc32.hddm"
+    source.write_bytes(header + binary)
+    cpp_copy = directory / "bad-crc32-C++-decoded.hddm"
+    report = run_build([cpp, source, cpp_copy]).strip().splitlines()
+    if (report[-1:] != [str(STREAM_RECORDS)] or not any("crc data integrity check failed" in line for line in report)
+            or payload(cpp_copy) != payload(plain)):
+        raise RuntimeError("C++ did not warn and decode a stream with a corrupted checksum")
+    try:
+        run_build([rust, source, directory / "bad-crc32-Rust-decoded.hddm"])
+    except RuntimeError as error:
+        if "CRC32 mismatch" in str(error):
+            print("CRC32: C++ warned and Rust rejected a corrupted checksum", flush=True)
+            return
+        raise
+    raise RuntimeError("Rust accepted a corrupted CRC32 checksum")
+
+
 def check_model(source, build, tools, directory, model, model_class):
     name = model.stem
     case = directory / name
@@ -85,6 +190,8 @@ def check_model(source, build, tools, directory, model, model_class):
             sized_case.mkdir()
             check_model_exchange(sized_case, f"{name}-{limits}", c_command, rust, cpp, 4)
         check_cpp_strings(case / "stock", rust, cpp)
+        stream_worker = build_rust_worker(tools, case, model, FIXTURES / "stream.rs")
+        check_large_compressed_records(case / "configured", stream_worker, cpp)
     else:
         check_model_exchange(case, name, [c], rust, cpp, 2)
 
@@ -125,6 +232,15 @@ def check_cpp_strings(directory, rust, cpp):
                "test1: Rust decoded C++ strings with embedded NULs", 4)
 
 
+def check_large_compressed_records(directory, rust, cpp):
+    source = directory / "from-c.hddm"
+    for codec, flags in (("zlib", 0x11), ("bzip2", 0x21)):
+        encoded = directory / f"from-rust-{codec}-crc32.hddm"
+        write_stream(rust, source, encoded, 4, [(0, flags)], f"test1: Rust wrote {codec} with CRC32")
+        check_copy([cpp], encoded, directory / f"cpp-decoded-{codec}-crc32.hddm",
+                   f"test1: C++ decoded a large Rust record split across {codec} blocks", 4, expected=source)
+
+
 def check_schema_evolution(source, build, tools, directory):
     versions = {}
     for version in ("base", "extended"):
@@ -154,16 +270,16 @@ def check_schema_evolution(source, build, tools, directory):
         projections[reader] = original, expected_c, expected_cpp
 
     base, _, c, cpp, native = versions["base"]
-    legacy = base / "legacy-rust.hddm"
-    write_legacy_attribute_order(native, legacy)
-    skipped = base / "c-legacy-projection.hddm"
-    run_copy([c], legacy, skipped, "evolution: C projected legacy attribute order", 2, ("event",))
+    reordered = base / "reordered-attributes.hddm"
+    write_reordered_attributes(native, reordered)
+    skipped = base / "c-reordered-projection.hddm"
+    run_copy([c], reordered, skipped, "evolution: C skipped reordered attributes", 2, ("event",))
     if skipped.read_bytes().split(b"</HDDM>\n", 1)[1] != pack(">iiii", 4, 0, 4, 0):
-        raise RuntimeError("evolution: C did not leave the legacy event links absent")
-    check_copy([cpp], legacy, base / "cpp-legacy-projection.hddm",
-               "evolution: C++ projected legacy attribute order", 2, expected=skipped, ignored=("event",))
+        raise RuntimeError("evolution: C did not leave the reordered event links absent")
+    check_copy([cpp], reordered, base / "cpp-reordered-projection.hddm",
+               "evolution: C++ skipped reordered attributes", 2, expected=skipped, ignored=("event",))
 
-    for reader, (case, model, c, cpp, native) in versions.items():
+    for reader, (case, model, c, cpp, _) in versions.items():
         rust = build_rust_worker(tools, case, model, FIXTURES / "worker.rs")
         original, expected_c, expected_cpp = projections[reader]
         rewritten = case / "rust-projection.hddm"
@@ -176,13 +292,13 @@ def check_schema_evolution(source, build, tools, directory):
                    2, expected=expected_cpp)
         check_copy([rust], expected_cpp, case / "rust-from-cpp.hddm", f"evolution: Rust decoded C++ {reader}", 2)
         if reader == "base":
-            check_copy([rust], legacy, case / "rust-legacy-projection.hddm",
-                       "evolution: Rust decoded legacy attribute order", 2, expected=native)
-            check_copy([rust, "--single"], legacy, case / "rust-single-legacy-projection.hddm",
-                       "evolution: Rust read legacy one record at a time", 2, expected=native)
+            check_copy([rust], reordered, case / "rust-reordered-projection.hddm",
+                       "evolution: Rust skipped reordered attributes", 2, expected=skipped)
+            check_copy([rust, "--single"], reordered, case / "rust-single-reordered-projection.hddm",
+                       "evolution: Rust skipped reordered attributes one record at a time", 2, expected=skipped)
 
 
-def write_legacy_attribute_order(source, destination):
+def write_reordered_attributes(source, destination):
     terminator = b"</HDDM>\n"
     header, records = source.read_bytes().split(terminator, 1)
     canonical = b'<event number="int" z="long">'
@@ -221,7 +337,7 @@ def main():
     parser = argparse.ArgumentParser(description="Check HDDM file exchange with generated C and C++ bindings")
     parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCES["JeffersonLab"],
                         help="Upstream HDDM checkout, defaulting to the pinned Jefferson Lab submodule")
-    parser.add_argument("--fixture", choices=[*MODELS, "bounded-lists", "evolution"],
+    parser.add_argument("--fixture", choices=[*MODELS, "bounded-lists", "evolution", "streams"],
                         help="Run one interoperability fixture")
     args = parser.parse_args()
     source = args.reference.expanduser().resolve()
@@ -233,12 +349,18 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="hddm-c-interop-") as scratch:
         directory = Path(scratch)
-        generators = ["hddm-c"]
+        generators = [] if args.fixture == "streams" else ["hddm-c"]
         if args.fixture is None or args.fixture in CPP_OUTPUT_MODELS or args.fixture == "evolution":
+            generators.append("hddm-cpp")
+        if args.fixture == "streams":
             generators.append("hddm-cpp")
         print(f"Building Rust bindings and upstream {' and '.join(generators)}", flush=True)
         build = build_reference_tools(source, directory, *generators)
         tools = build_rust_tools(directory)
+        if args.fixture == "streams":
+            cpp = build_cpp_worker(source, build, directory)
+            check_stream_exchange(source, build, tools, directory, cpp)
+            return
         if args.fixture == "evolution":
             check_schema_evolution(source, build, tools, directory)
             return
@@ -260,6 +382,7 @@ def main():
             check_model(source, build, tools, directory, MODEL.parent / f"{name}.hddm", model_class)
         check_bounded_lists(source, build, tools, directory)
         check_schema_evolution(source, build, tools, directory)
+        check_stream_exchange(source, build, tools, directory, cpp)
 
 
 if __name__ == "__main__":

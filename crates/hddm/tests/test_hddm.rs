@@ -3,11 +3,9 @@ use std::{
     io::{ErrorKind, Write},
 };
 
-use bzip2::{Compression as BzCompression, write::BzEncoder};
-use flate2::{Compression as FlateCompression, write::ZlibEncoder};
 use hddm::{
     Compression, ElementReader, HddmError, HddmFile, HddmPrimitiveRead, HddmPrimitiveWrite,
-    HddmRead, HddmResult, HddmSchema, HddmString, HddmWrite, HddmWriter, Particle,
+    HddmRead, HddmResult, HddmSchema, HddmString, HddmWrite, HddmWriter, Integrity, Particle,
 };
 
 const MODEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -299,6 +297,39 @@ fn test_roundtrip_bzip2() -> HddmResult<()> {
 }
 
 #[test]
+fn rejects_corrupt_and_truncated_crc32_trailers() -> HddmResult<()> {
+    let path = tempfile::NamedTempFile::new()?;
+    let mut output = HddmFile::create(path.path(), MODEL)?.with_integrity(Integrity::Crc32)?;
+    let record = generate_events().remove(0);
+    output.write_record(&record)?;
+    output.finish()?;
+    let original = fs::read(path.path())?;
+
+    let mut input = HddmFile::open(path.path())?;
+    assert_eq!(input.read_record::<Hddm>()?, Some(record));
+    assert!(input.read_record::<Hddm>()?.is_none());
+
+    let mut corrupted = original.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    fs::write(path.path(), corrupted)?;
+    let mut input = HddmFile::open(path.path())?;
+    let mut records = input.records::<Hddm>()?;
+    assert!(matches!(
+        records.next(),
+        Some(Err(HddmError::FormatError(message))) if message.contains("CRC32 mismatch")
+    ));
+    assert!(records.next().is_none());
+
+    fs::write(path.path(), &original[..original.len() - 1])?;
+    let mut input = HddmFile::open(path.path())?;
+    assert!(matches!(
+        input.read_record::<Hddm>(),
+        Err(HddmError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof
+    ));
+    Ok(())
+}
+
+#[test]
 fn test_compression_switching() -> HddmResult<()> {
     let path = tempfile::NamedTempFile::new()?;
     let path = path.path();
@@ -329,45 +360,22 @@ fn test_compression_switching() -> HddmResult<()> {
 }
 
 #[test]
-fn reads_legacy_streams_with_compression_switches() -> HddmResult<()> {
-    let events = generate_events();
-    let mut record_writer = HddmWriter::new(Vec::new());
-    for event in &events {
-        event.write_hddm(&mut record_writer)?;
-    }
-    let records = record_writer.into_inner();
-
-    let mut zlib = ZlibEncoder::new(Vec::new(), FlateCompression::default());
-    zlib.write_all(&records)?;
-    let mut bzip2 = BzEncoder::new(Vec::new(), BzCompression::default());
-    bzip2.write_all(&records)?;
-
-    // Encode the status tokens and length-prefixed compression blocks used by older writers.
-    let mut stream = MODEL.as_bytes().to_vec();
-    stream.extend_from_slice(&records);
-    for (status, block) in [
-        (0x10, zlib.finish()?),
-        (0x20, bzip2.finish()?),
-        (0, records),
-    ] {
-        for word in [1_i32, 8, 0, status] {
-            stream.extend_from_slice(&word.to_be_bytes());
-        }
-        if status != 0 {
-            stream.extend_from_slice(&(block.len() as u32).to_be_bytes());
-        }
-        stream.extend_from_slice(&block);
-    }
-
+fn rejects_an_uncompressed_status_token_inside_a_compressed_stream() -> HddmResult<()> {
     let path = tempfile::NamedTempFile::new()?;
+    let mut output = HddmFile::create(path.path(), MODEL)?.with_compression(Compression::Zlib)?;
+    let record = generate_events().remove(0);
+    output.write_record(&record)?;
+    output.finish()?;
+
+    let mut stream = fs::read(path.path())?;
+    stream.extend([1_i32, 8, 0, 0].into_iter().flat_map(i32::to_be_bytes));
     fs::write(path.path(), stream)?;
     let mut input = HddmFile::open(path.path())?;
-    for _ in 0..4 {
-        for event in &events {
-            assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(event));
-        }
-    }
-    assert_eq!(input.read_record::<Hddm>()?, None);
+    assert_eq!(input.read_record::<Hddm>()?, Some(record));
+    assert!(matches!(
+        input.read_record::<Hddm>(),
+        Err(HddmError::FormatError(_))
+    ));
     Ok(())
 }
 

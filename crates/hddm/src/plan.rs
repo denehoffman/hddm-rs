@@ -11,8 +11,6 @@ pub struct ModelPlan {
 #[derive(Debug, Clone)]
 pub struct ElementPlan {
     pub element_name: String,
-    /// Generated attribute indices in the order they appear on the wire.
-    pub attribute_order: Vec<usize>,
     pub children: Vec<ChildPlan>,
 }
 
@@ -49,12 +47,12 @@ pub fn build_model_plan(input: &HddmModel, generated: &HddmModel) -> HddmResult<
         )));
     }
 
-    let Some(order) = attribute_order(input, generated) else {
+    if input.attributes != generated.attributes {
         return Err(HddmError::FormatError(format!(
             "HDDM attribute mismatch in element `{}`",
             input.name
         )));
-    };
+    }
     if input.is_repeated() != generated.is_repeated() {
         return Err(HddmError::FormatError(format!(
             "HDDM list encoding mismatch in element `{}`",
@@ -63,31 +61,11 @@ pub fn build_model_plan(input: &HddmModel, generated: &HddmModel) -> HddmResult<
     }
 
     Ok(ModelPlan {
-        root: build_element_plan(input, generated, order),
+        root: build_element_plan(input, generated),
     })
 }
 
-fn attribute_order(input: &ElementDef, generated: &ElementDef) -> Option<Vec<usize>> {
-    if input.attributes.len() != generated.attributes.len() {
-        return None;
-    }
-    input
-        .attributes
-        .iter()
-        .map(|attr| {
-            generated
-                .attributes
-                .iter()
-                .position(|target| target == attr)
-        })
-        .collect()
-}
-
-fn build_element_plan(
-    input: &ElementDef,
-    generated: &ElementDef,
-    order: Vec<usize>,
-) -> ElementPlan {
+fn build_element_plan(input: &ElementDef, generated: &ElementDef) -> ElementPlan {
     let children = input
         .children
         .iter()
@@ -99,16 +77,15 @@ fn build_element_plan(
                 .enumerate()
                 .find(|(_, target)| target.name == child.name)
                 .filter(|(_, target)| {
-                    child.min_occurs == target.min_occurs
+                    child.attributes == target.attributes
+                        && child.min_occurs == target.min_occurs
                         && child.max_occurs == target.max_occurs
                         && child.fixed_attributes == target.fixed_attributes
                 })
-                .and_then(|(generated_index, target)| {
-                    Some(ChildPlan::Decode {
-                        input_index,
-                        generated_index,
-                        plan: build_element_plan(child, target, attribute_order(child, target)?),
-                    })
+                .map(|(generated_index, target)| ChildPlan::Decode {
+                    input_index,
+                    generated_index,
+                    plan: build_element_plan(child, target),
                 });
             // The upstream readers skip the entire length-prefixed branch on a tag collision.
             decode.unwrap_or(ChildPlan::Skip { input_index })
@@ -117,7 +94,6 @@ fn build_element_plan(
 
     ElementPlan {
         element_name: input.name.clone(),
-        attribute_order: order,
         children,
     }
 }

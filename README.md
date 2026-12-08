@@ -60,7 +60,9 @@ See the [benchmark instructions](models/benchmarks/README.md) for build requirem
 
 ### Writing a file
 
-`create` defaults to plain output, which is the format the original C reader accepts. Selecting `Compression::None` on a writer that is already uncompressed leaves the stream unchanged. Zlib and bzip2 are opt-in.
+`create` defaults to uncompressed output without integrity checks, which the original C reader accepts. For C++ interchange, use `with_compression(Compression::Zlib)` or `with_compression(Compression::Bzip2)` and optionally `with_integrity(Integrity::Crc32)`. CRC32 also works on uncompressed C++ streams. Rust verifies each CRC32 checksum when reading.
+
+The original C++ bindings handle switches between zlib and bzip2 and changes to CRC32 within a file. Start a new file when returning to plain output for C++ interchange.
 
 The writer checks the record's `HddmSchema` against the output header and validates the encoded layout before writing the record. Generated root types implement `HddmSchema` and use the original C and C++ attribute order. For hand-written root types, implement `HddmSchema` for the declared model. Put data attributes in name order in the model and declare the Rust fields in that same order for C and C++ interchange.
 
@@ -83,7 +85,7 @@ while let Some(event) = file.read_record::<MyType>()? {
 }
 ```
 
-When reading another version of the same HDDM class, generated bindings match child elements by name. Missing children and branches with incompatible attributes or occurrence bounds are returned as absent. Older Rust files can be read in the attribute order recorded in their headers.
+When reading another version of the same HDDM class, generated bindings match child elements by name. Missing children and branches with incompatible attribute layouts or occurrence bounds are returned as absent. Attribute order is part of the layout.
 
 ### Derive Macros
 

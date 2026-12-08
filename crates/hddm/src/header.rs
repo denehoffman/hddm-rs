@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_data_fields_in_headers_with_legacy_fixed_metadata() -> HddmResult<()> {
+    fn reads_data_fields_in_native_headers_with_unescaped_fixed_metadata() -> HddmResult<()> {
         let header = b"<HDDM class=\"x\">\n  <value comment=\"a & b\" x=\"int\" />\n</HDDM>\n";
         let (model, _) = read_header_streaming(&mut header.as_slice())?;
         assert_eq!(model.root.children[0].attributes[0].name, "x");

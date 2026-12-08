@@ -3,6 +3,7 @@ pub mod header;
 pub(crate) mod particles;
 pub(crate) mod plan;
 pub(crate) mod read;
+mod stream;
 mod string;
 pub(crate) mod write;
 pub(crate) mod xdr;
@@ -12,7 +13,7 @@ pub mod prelude {
         ChildPlan, Compression, ElementPlan, ElementReader, HddmError, HddmFileReader,
         HddmFileWriter, HddmModel, HddmPrimitiveRead, HddmPrimitiveWrite, HddmRead,
         HddmReadPlanned, HddmReader, HddmResult, HddmSchema, HddmString, HddmWrite, HddmWriter,
-        ModelPlan, build_model_plan, validate_models,
+        Integrity, ModelPlan, build_model_plan, validate_models,
     };
 }
 
@@ -30,6 +31,7 @@ pub use header::HddmModel;
 pub use particles::Particle;
 pub use plan::{ChildPlan, ElementPlan, ModelPlan, build_model_plan, validate_models};
 pub use read::{ElementReader, HddmPrimitiveRead, HddmRead, HddmReadPlanned, HddmReader};
+pub use stream::Integrity;
 pub use string::HddmString;
 pub use write::{HddmPrimitiveWrite, HddmWrite, HddmWriter};
 
@@ -38,10 +40,6 @@ use crate::{
     read::HddmRecordReader,
     write::{ElementLayout, HddmRecordWriter},
 };
-
-const K_NO_COMPRESSION: i32 = 0x00;
-const K_Z_COMPRESSION: i32 = 0x10;
-const K_BZ2_COMPRESSION: i32 = 0x20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
@@ -248,8 +246,20 @@ impl HddmFileWriter {
     }
 
     /// Changes compression for subsequent records. Re-selecting the current mode has no effect.
+    /// Use a new file to return to plain output when exchanging files with the original C++ bindings.
     pub fn set_compression(&mut self, compression: Compression) -> HddmResult<()> {
         self.records.switch_compression(compression)
+    }
+
+    /// Sets integrity checks for subsequent records.
+    pub fn with_integrity(mut self, integrity: Integrity) -> HddmResult<Self> {
+        self.set_integrity(integrity)?;
+        Ok(self)
+    }
+
+    /// Sets integrity checks for subsequent records. Re-selecting the current mode has no effect.
+    pub fn set_integrity(&mut self, integrity: Integrity) -> HddmResult<()> {
+        self.records.switch_integrity(integrity)
     }
 
     pub fn flush(&mut self) -> HddmResult<()> {
