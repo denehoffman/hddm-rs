@@ -9,6 +9,8 @@ just benchmark
 
 On a case-insensitive filesystem, Git can show `HDDMConfig.cmake.in` as modified because upstream tracks two CMake templates that differ only in capitalization. The benchmark builds the generator targets successfully with that checkout.
 
+The runner corrects the pinned generators’ checksum formatting bound in a temporary copy of the upstream source. This lets them run with libc bounds checking enabled.
+
 Pass `--reference LABEL=SOURCE` to use a different checkout, or repeat the option to compare several revisions. The benchmark prints each checkout's commit SHA when Git metadata is available.
 
 ```sh

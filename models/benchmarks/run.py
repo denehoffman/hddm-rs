@@ -71,6 +71,20 @@ def build_rust(directory):
 
 
 def build_reference_tools(source, directory, *generators):
+    parser_path = Path("src/XParsers.cpp")
+    if (source / parser_path).is_file():
+        parser = (source / parser_path).read_bytes()
+        old_bound = b'snprintf(hex_output + di * 2, 32, "%02x", digest[di]);'
+        if old_bound in parser:
+            # Each call writes two hex digits and a terminator. Fortified libc
+            # rejects the upstream bound of 32 for the tail of the array.
+            snapshot = directory / "reference-source"
+            ignore = shutil.ignore_patterns(".git", "hddm-bench-*", "hddm-c-interop-*", directory.name)
+            shutil.copytree(source, snapshot, ignore=ignore)
+            (snapshot / parser_path).write_bytes(parser.replace(
+                old_bound, b'snprintf(hex_output + di * 2, 3, "%02x", digest[di]);', 1,
+            ))
+            source = snapshot
     build = directory / "build"
     run_build(["cmake", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
                "-DBUILD_SHARED_LIBS=OFF", "-DENABLE_ISTREAM_OVER_HTTP=OFF",
