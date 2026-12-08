@@ -118,10 +118,12 @@ def expected_read(records):
     return f"{records} {event_ids + ticks + records * (90001 + 31)}"
 
 
-def measure(worker, operation, path, records):
+def measure(worker, operation, path, records, status=0):
     args = [str(worker), operation, str(path)]
     if operation == "write":
         args.append(str(records))
+        if status:
+            args.append(str(status))
     with tempfile.TemporaryFile() as output:
         actions = [(os.POSIX_SPAWN_DUP2, output.fileno(), 1)]
         start = time.perf_counter()
@@ -157,7 +159,7 @@ def payload(path):
     raise RuntimeError(f"Missing HDDM header terminator in {path}")
 
 
-def benchmark(workers, directory, records, repeats):
+def benchmark(workers, directory, records, repeats, status=0):
     small = directory / "check.hddm"
     measure(workers["Rust"], "write", small, CHECK_RECORDS)
     reference_payload = payload(small)
@@ -167,19 +169,27 @@ def benchmark(workers, directory, records, repeats):
 
     scratch = directory / "output.hddm"
     write_sizes = {}
+    decoded = directory / "decoded.hddm"
     for label, worker in workers.items():
-        measure(worker, "read", small, CHECK_RECORDS)
-        measure(worker, "write", scratch, CHECK_RECORDS)
-        if payload(scratch) != reference_payload:
-            raise RuntimeError(f"{label} wrote different HDDM record bytes")
-        write_sizes[label] = scratch.stat().st_size + (records - CHECK_RECORDS) * record_bytes
+        measure(worker, "write", scratch, CHECK_RECORDS, status)
+        if status:
+            for reader_label, reader in workers.items():
+                report = run_build([reader, "copy", scratch, decoded]).strip()
+                if report != str(CHECK_RECORDS) or payload(decoded) != reference_payload:
+                    raise RuntimeError(f"{reader_label} decoded different HDDM records from {label}")
+        else:
+            measure(worker, "read", small, CHECK_RECORDS)
+            if payload(scratch) != reference_payload:
+                raise RuntimeError(f"{label} wrote different HDDM record bytes")
+            write_sizes[label] = scratch.stat().st_size + (records - CHECK_RECORDS) * record_bytes
         scratch.unlink()
 
     fixture = directory / "input.hddm"
-    measure(workers["Rust"], "write", fixture, records)
+    measure(workers["Rust"], "write", fixture, records, status)
     print(f"\n{records:,} records, 32 hits per record, {repeats} trials per operation", flush=True)
     print(f"{fixture.stat().st_size / 1024**2:.1f} MiB shared read fixture", flush=True)
-    print(f"\n{'Implementation':<25} {'Operation':<9} {'Seconds':>10} {'Records/s':>14} {'Peak RSS MiB':>14}",
+    print(f"\n{'Implementation':<25} {'Operation':<9} {'Seconds':>10} {'Records/s':>14} "
+          f"{'Peak RSS MiB':>14} {'File MiB':>10}",
           flush=True)
     order = list(workers.items())
     for operation in ("read", "write"):
@@ -187,17 +197,19 @@ def benchmark(workers, directory, records, repeats):
         path = fixture if operation == "read" else scratch
         for trial in range(repeats + 1):
             for label, worker in order:
-                sample = measure(worker, operation, path, records)
+                elapsed, rss = measure(worker, operation, path, records, status)
+                size = path.stat().st_size
                 if operation == "write":
-                    if path.stat().st_size != write_sizes[label]:
+                    if size != write_sizes.setdefault(label, size):
                         raise RuntimeError(f"{label} wrote an unexpected file size")
                     path.unlink()
                 if trial > 0:
-                    samples[label].append(sample)
+                    samples[label].append((elapsed, rss, size))
             order = order[1:] + order[:1]
         for label, measurements in samples.items():
-            elapsed, rss = map(statistics.median, zip(*measurements))
-            print(f"{label:<25} {operation:<9} {elapsed:>10.4f} {records / elapsed:>14,.0f} {rss:>14.2f}",
+            elapsed, rss, size = map(statistics.median, zip(*measurements))
+            print(f"{label:<25} {operation:<9} {elapsed:>10.4f} {records / elapsed:>14,.0f} "
+                  f"{rss:>14.2f} {size / 1024**2:>10.2f}",
                   flush=True)
 
 
@@ -218,6 +230,8 @@ def main():
                              "Defaults to the Jefferson Lab and Richard Jones submodules.")
     parser.add_argument("--records", type=positive_integer, default=200_000)
     parser.add_argument("--repeats", type=positive_integer, default=5)
+    parser.add_argument("--compression", choices=("none", "zlib", "bzip2"), default="none")
+    parser.add_argument("--crc32", action="store_true")
     args = parser.parse_args()
     if sys.platform not in ("darwin", "linux"):
         parser.error("the benchmark requires macOS or Linux")
@@ -238,7 +252,9 @@ def main():
             parser.error(f"missing benchmark submodules ({', '.join(missing)}). From the repo root, run "
                          "`git submodule update --init -- models/benchmarks/references`")
 
+    status = {"none": 0, "zlib": 0x10, "bzip2": 0x20}[args.compression] | int(args.crc32)
     print(platform.platform(), flush=True)
+    print(f"Compression {args.compression}, CRC32 {'on' if args.crc32 else 'off'}", flush=True)
     with tempfile.TemporaryDirectory(prefix="hddm-bench-") as scratch:
         directory = Path(scratch)
         print("Building Rust (release)", flush=True)
@@ -246,11 +262,16 @@ def main():
         for index, (label, source) in enumerate(references.items()):
             revision = subprocess.run(["git", "-C", source, "rev-parse", "HEAD"],
                                       capture_output=True, text=True).stdout.strip()
-            print(f"Building {label} C/C++ (release), {revision or source}", flush=True)
+            native = "C++" if status else "C/C++"
+            print(f"Building {label} {native} (release), {revision or source}", flush=True)
             build_dir = directory / f"reference-{index}"
             build_dir.mkdir()
-            workers[f"{label} C"], workers[f"{label} C++"] = build_reference(source, build_dir)
-        benchmark(workers, directory, args.records, args.repeats)
+            if status:
+                build = build_reference_tools(source, build_dir, "hddm-cpp")
+                workers[f"{label} C++"] = build_cpp_worker(source, build, build_dir)
+            else:
+                workers[f"{label} C"], workers[f"{label} C++"] = build_reference(source, build_dir)
+        benchmark(workers, directory, args.records, args.repeats, status)
 
 
 if __name__ == "__main__":

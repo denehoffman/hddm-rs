@@ -39,11 +39,8 @@ impl<R: BufRead> HddmRecordReader<R> {
         self.status
     }
 
-    pub fn next_record_payload(&mut self) -> HddmResult<Option<Vec<u8>>> {
-        let mut payload = Vec::new();
-        Ok(self
-            .read_record_payload(&mut payload, false)?
-            .then_some(payload))
+    pub(crate) fn next_record_payload(&mut self, payload: &mut Vec<u8>) -> HddmResult<bool> {
+        self.read_record_payload(payload, false)
     }
 
     pub(crate) fn read_append_payload(&mut self, payload: &mut Vec<u8>) -> HddmResult<bool> {
@@ -65,11 +62,7 @@ impl<R: BufRead> HddmRecordReader<R> {
             if let Some(crc) = &mut crc {
                 crc.update(&bytes[..width]);
             }
-            if self.status.compression == Compression::None {
-                self.raw.consume(width);
-            } else {
-                self.block.consume(width);
-            }
+            self.consume_decoded(width);
             remaining -= width;
         }
         self.verify_record_crc(crc)?;
@@ -87,11 +80,15 @@ impl<R: BufRead> HddmRecordReader<R> {
             return Ok(false);
         };
         let size = i32::from_be_bytes(size_bytes) as usize;
-        // Grow as bytes arrive so a truncated record cannot force a large allocation.
+        // Copy bytes as they arrive so a truncated record cannot force a large allocation.
         while payload.len() < size {
-            let start = payload.len();
-            payload.resize(size.min(start + 64 * 1024), 0);
-            self.read_decoded_exact(&mut payload[start..])?;
+            let bytes = self.fill_decoded()?;
+            let width = bytes.len().min(size - payload.len());
+            if width == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            payload.extend_from_slice(&bytes[..width]);
+            self.consume_decoded(width);
         }
         let mut crc = self.record_crc(&size_bytes);
         if let Some(crc) = &mut crc {
@@ -224,6 +221,14 @@ impl<R: BufRead> HddmRecordReader<R> {
             }
         }
         Ok(self.block.fill_buf()?)
+    }
+
+    fn consume_decoded(&mut self, width: usize) {
+        if self.status.compression == Compression::None {
+            self.raw.consume(width);
+        } else {
+            self.block.consume(width);
+        }
     }
 
     fn read_decoded_exact(&mut self, mut out: &mut [u8]) -> HddmResult<()> {

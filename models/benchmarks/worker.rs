@@ -9,8 +9,18 @@ const SIDES: usize = 2;
 const HITS: usize = 4;
 const RUN_NUMBER: i32 = 90001;
 
-fn write_records(path: &str, count: i32) -> Result<(), hddm::HddmError> {
+fn write_records(path: &str, count: i32, status: u8) -> Result<(), Box<dyn Error>> {
+    let compression = match status & !1 {
+        0 => hddm::Compression::None,
+        0x10 => hddm::Compression::Zlib,
+        0x20 => hddm::Compression::Bzip2,
+        _ => return Err("unsupported benchmark stream status".into()),
+    };
     let mut output = model::create(path)?;
+    output.set_compression(compression)?;
+    if status & 1 != 0 {
+        output.set_integrity(hddm::Integrity::Crc32)?;
+    }
     for id in 0..count {
         let slabs = (0..SLABS)
             .map(|slab| model::Slab {
@@ -45,7 +55,7 @@ fn write_records(path: &str, count: i32) -> Result<(), hddm::HddmError> {
         };
         output.write_record(&record)?;
     }
-    output.finish()
+    Ok(output.finish()?)
 }
 
 fn write_sparse_records(path: &str) -> Result<(), hddm::HddmError> {
@@ -109,7 +119,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     match args.as_slice() {
         [_, mode, path] if mode == "read" => read_records(path)?,
         [_, mode, path] if mode == "write-empty" => {
-            write_records(path, 0)?;
+            write_records(path, 0, 0)?;
             return Ok(());
         }
         [_, mode, path] if mode == "write-sparse" => {
@@ -119,16 +129,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         [_, mode, source, destination] if mode == "copy" => {
             return copy_records(source, destination);
         }
-        [_, mode, path, count] if mode == "write" => {
+        [_, mode, path, count, status @ ..] if mode == "write" && status.len() <= 1 => {
             let count = count.parse::<i32>()?;
             if count < 1 {
                 return Err("RECORDS must be positive".into());
             }
-            write_records(path, count)?;
+            let status = status
+                .first()
+                .map(|flags| flags.parse::<u8>())
+                .transpose()?
+                .unwrap_or(0);
+            write_records(path, count, status)?;
         }
         _ => {
             return Err(concat!(
-                "Usage: worker read FILE | write FILE RECORDS | write-empty FILE | ",
+                "Usage: worker read FILE | write FILE RECORDS [STATUS] | write-empty FILE | ",
                 "write-sparse FILE | copy INPUT OUTPUT"
             )
             .into());

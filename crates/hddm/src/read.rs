@@ -312,6 +312,11 @@ impl ElementReader {
         }
     }
 
+    pub(crate) fn into_payload(self) -> Vec<u8> {
+        let payload = self.reader.xdr.inner.into_inner();
+        Arc::try_unwrap(payload.bytes).unwrap_or_default()
+    }
+
     /// Read a list, preserving the distinction between an absent and a zero-count list.
     pub fn read_optional_list<T: HddmRead>(&mut self) -> HddmResult<Option<Vec<T>>> {
         self.read_element(|element| {

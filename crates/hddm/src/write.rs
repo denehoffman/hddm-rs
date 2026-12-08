@@ -11,20 +11,28 @@ mod layout;
 pub(crate) use layout::ElementLayout;
 
 fn wire_size(size: usize, kind: &str) -> HddmResult<i32> {
-    i32::try_from(size)
-        .map_err(|_| HddmError::FormatError(format!("HDDM {kind} too large: {size}")))
+    i32::try_from(size).map_err(|_| wire_size_error(size, kind))
+}
+
+#[cold]
+fn wire_size_error(size: usize, kind: &str) -> HddmError {
+    HddmError::FormatError(format!("HDDM {kind} too large: {size}"))
 }
 
 pub struct HddmWriter<W: Write> {
     xdr: XdrWriter<W>,
-    scratch: Vec<Vec<u8>>,
+    scratch: Vec<u8>,
+    buffered: Option<AsBuffered<W>>,
 }
+
+type AsBuffered<W> = fn(&mut HddmWriter<W>) -> &mut HddmWriter<Vec<u8>>;
 
 impl<W: Write> HddmWriter<W> {
     pub fn new(inner: W) -> Self {
         Self {
             xdr: XdrWriter::new(inner),
             scratch: Vec::new(),
+            buffered: None,
         }
     }
 
@@ -69,24 +77,22 @@ impl<W: Write> HddmWriter<W> {
     where
         F: FnOnce(&mut HddmWriter<Vec<u8>>) -> HddmResult<()>,
     {
-        // Pass the remaining buffers down so each active element gets its own allocation.
-        let mut xdr = XdrWriter::new(self.scratch.pop().unwrap_or_default());
-        xdr.allow_embedded_nul = self.xdr.allow_embedded_nul;
-        let mut payload_writer = HddmWriter {
-            xdr,
-            scratch: std::mem::take(&mut self.scratch),
-        };
+        if let Some(buffered) = self.buffered {
+            return buffered(self).encode_element(f);
+        }
+
+        let buffer = std::mem::take(&mut self.scratch);
+        let mut payload_writer = HddmWriter::for_buffer(buffer);
+        payload_writer.xdr.allow_embedded_nul = self.xdr.allow_embedded_nul;
         let result = f(&mut payload_writer);
-        let HddmWriter { xdr, scratch } = payload_writer;
-        self.scratch = scratch;
-        let mut payload = xdr.into_inner();
+        let mut payload = payload_writer.into_inner();
         let result = result.and_then(|()| {
             self.write_i32(wire_size(payload.len(), "element")?)?;
             self.xdr.write_all(&payload)?;
             Ok(())
         });
         payload.clear();
-        self.scratch.push(payload);
+        self.scratch = payload;
         result
     }
 
@@ -125,6 +131,35 @@ impl<W: Write> HddmWriter<W> {
 
     pub fn into_inner(self) -> W {
         self.xdr.into_inner()
+    }
+}
+
+impl HddmWriter<Vec<u8>> {
+    fn for_buffer(buffer: Vec<u8>) -> Self {
+        let mut writer = Self::new(buffer);
+        // Only a Vec-backed writer can reserve and update length words in place.
+        writer.buffered = Some(|writer| writer);
+        writer
+    }
+
+    fn encode_element(
+        &mut self,
+        encode: impl FnOnce(&mut Self) -> HddmResult<()>,
+    ) -> HddmResult<()> {
+        let start = self.xdr.inner.len();
+        self.xdr.inner.extend_from_slice(&[0; 4]);
+        let result = encode(self).and_then(|()| {
+            let payload_size = self.xdr.inner.len().checked_sub(start + 4).ok_or_else(|| {
+                HddmError::FormatError("HDDM element buffer was replaced while writing".into())
+            })?;
+            let size = wire_size(payload_size, "element")?;
+            self.xdr.inner[start..start + 4].copy_from_slice(&size.to_be_bytes());
+            Ok(())
+        });
+        if result.is_err() {
+            self.xdr.inner.truncate(start);
+        }
+        result
     }
 }
 
@@ -195,18 +230,20 @@ impl HddmPrimitiveWrite for HddmString {
 }
 
 pub struct HddmRecordWriter<W: Write> {
-    raw: W,
+    raw: Option<W>,
     status: StreamStatus,
     failed: bool,
     record_writer: HddmWriter<Vec<u8>>,
+    pending: Vec<u8>,
 }
 impl<W: Write> HddmRecordWriter<W> {
     pub fn new(raw: W, status: StreamStatus) -> Self {
         Self {
-            raw,
+            raw: Some(raw),
             status,
             failed: false,
-            record_writer: HddmWriter::new(Vec::new()),
+            record_writer: HddmWriter::for_buffer(Vec::new()),
+            pending: Vec::new(),
         }
     }
 
@@ -237,8 +274,11 @@ impl<W: Write> HddmRecordWriter<W> {
         if status == self.status {
             return Ok(());
         }
-        // A status word is carried by the active codec, just like a record.
-        let result = write_stream_bytes(&mut self.raw, self.status.compression, &status.token());
+        // Finish the current block before emitting the transition in the old mode.
+        let raw = self.raw.as_mut().unwrap();
+        let compression = self.status.compression;
+        let result = flush_pending(raw, compression, &mut self.pending)
+            .and_then(|()| write_stream_bytes(raw, compression, &status.token()));
         self.check_output(result)?;
         self.status = status;
         Ok(())
@@ -269,17 +309,24 @@ impl<W: Write> HddmRecordWriter<W> {
             crc.update(bytes);
             bytes.extend_from_slice(&crc.sum().to_be_bytes());
         }
-        let result = write_stream_bytes(&mut self.raw, self.status.compression, bytes);
+        let result = write_record_bytes(
+            self.raw.as_mut().unwrap(),
+            self.status.compression,
+            &mut self.pending,
+            bytes,
+        );
         self.check_output(result)
     }
     pub fn flush(&mut self) -> HddmResult<()> {
         self.check_writable()?;
-        let result = self.raw.flush().map_err(Into::into);
+        let raw = self.raw.as_mut().unwrap();
+        let result = flush_pending(raw, self.status.compression, &mut self.pending)
+            .and_then(|()| raw.flush().map_err(Into::into));
         self.check_output(result)
     }
 
-    pub(crate) fn into_inner(self) -> W {
-        self.raw
+    pub(crate) fn into_inner(mut self) -> W {
+        self.raw.take().unwrap()
     }
 
     fn check_writable(&self) -> HddmResult<()> {
@@ -297,6 +344,56 @@ impl<W: Write> HddmRecordWriter<W> {
     }
 }
 
+impl<W: Write> Drop for HddmRecordWriter<W> {
+    fn drop(&mut self) {
+        if !self.failed
+            && let Some(raw) = &mut self.raw
+        {
+            let _ = flush_pending(raw, self.status.compression, &mut self.pending);
+        }
+    }
+}
+
+// Keep members within the original xstream input buffer, including data that
+// expands slightly on compression.
+const COMPRESSED_BLOCK_SIZE: usize = 256 * 1024;
+
+fn write_record_bytes(
+    raw: &mut impl Write,
+    compression: Compression,
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+) -> HddmResult<()> {
+    if compression == Compression::None {
+        raw.write_all(bytes)?;
+        return Ok(());
+    }
+
+    if pending.len() + bytes.len() > COMPRESSED_BLOCK_SIZE {
+        flush_pending(raw, compression, pending)?;
+    }
+    if bytes.len() > COMPRESSED_BLOCK_SIZE {
+        return write_stream_bytes(raw, compression, bytes);
+    }
+    if pending.capacity() == 0 {
+        pending.reserve_exact(COMPRESSED_BLOCK_SIZE);
+    }
+    pending.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn flush_pending(
+    raw: &mut impl Write,
+    compression: Compression,
+    pending: &mut Vec<u8>,
+) -> HddmResult<()> {
+    if !pending.is_empty() {
+        raw.write_all(&compress_block(pending, compression)?)?;
+        pending.clear();
+    }
+    Ok(())
+}
+
 fn write_stream_bytes<W: Write>(
     raw: &mut W,
     compression: Compression,
@@ -305,9 +402,7 @@ fn write_stream_bytes<W: Write>(
     if compression == Compression::None {
         raw.write_all(bytes)?;
     } else {
-        // Keep each member well within the original xstream input buffer, even
-        // for large records whose data grows slightly after compression.
-        for chunk in bytes.chunks(256 * 1024) {
+        for chunk in bytes.chunks(COMPRESSED_BLOCK_SIZE) {
             raw.write_all(&compress_block(chunk, compression)?)?;
         }
     }

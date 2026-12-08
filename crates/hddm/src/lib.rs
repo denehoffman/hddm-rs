@@ -19,7 +19,7 @@ pub mod prelude {
 }
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write},
     path::Path,
@@ -82,6 +82,7 @@ pub type HddmFileReader = HddmStreamReader<BufReader<File>>;
 pub struct HddmStreamReader<R: BufRead> {
     pub header: HddmModel,
     records: HddmRecordReader<R>,
+    payload: Vec<u8>,
     plan_cache: HashMap<usize, ModelPlan>,
 }
 impl HddmFileReader {
@@ -104,6 +105,7 @@ impl<R: BufRead> HddmStreamReader<R> {
         Ok(Self {
             header,
             records: HddmRecordReader::new(raw),
+            payload: Vec::new(),
             plan_cache: HashMap::new(),
         })
     }
@@ -121,15 +123,16 @@ impl<R: BufRead> HddmStreamReader<R> {
     {
         let plan = Self::plan_for::<T>(&self.header, &mut self.plan_cache)?;
         let records = &mut self.records;
+        let payload = &mut self.payload;
         let mut done = false;
         Ok(std::iter::from_fn(move || {
             if done {
                 return None;
             }
 
-            let record = match records.next_record_payload() {
-                Ok(Some(payload)) => Self::decode_record::<T>(payload, plan),
-                Ok(None) => {
+            let record = match records.next_record_payload(payload) {
+                Ok(true) => Self::decode_record::<T>(payload, plan),
+                Ok(false) => {
                     done = true;
                     return None;
                 }
@@ -145,10 +148,10 @@ impl<R: BufRead> HddmStreamReader<R> {
         T: HddmRead + HddmReadPlanned + HddmSchema,
     {
         let plan = Self::plan_for::<T>(&self.header, &mut self.plan_cache)?;
-        let Some(payload) = self.records.next_record_payload()? else {
+        if !self.records.next_record_payload(&mut self.payload)? {
             return Ok(None);
-        };
-        Self::decode_record(payload, plan).map(Some)
+        }
+        Self::decode_record(&mut self.payload, plan).map(Some)
     }
 
     /// Skip one record without decoding its fields. Returns `false` at clean EOF.
@@ -184,17 +187,18 @@ impl<R: BufRead> HddmStreamReader<R> {
     }
 
     fn decode_record<T: HddmRead + HddmReadPlanned>(
-        payload: Vec<u8>,
+        payload: &mut Vec<u8>,
         plan: Option<&ModelPlan>,
     ) -> HddmResult<T> {
-        let mut element = ElementReader::from_payload(payload);
-        let value = if let Some(plan) = plan {
-            T::read_contents_planned(&mut element, &plan.root)?
+        let mut element = ElementReader::from_payload(std::mem::take(payload));
+        let result = if let Some(plan) = plan {
+            T::read_contents_planned(&mut element, &plan.root)
         } else {
-            T::read_contents(&mut element)?
+            T::read_contents(&mut element)
         };
-        element.ensure_empty()?;
-        Ok(value)
+        let result = result.and_then(|value| element.ensure_empty().map(|()| value));
+        *payload = element.into_payload();
+        result
     }
 }
 
@@ -219,12 +223,17 @@ impl<R: BufRead + Seek> HddmStreamReader<R> {
 /// An HDDM writer backed by a locked, buffered file.
 pub type HddmFileWriter = HddmStreamWriter<BufWriter<File>>;
 
+const FILE_WRITE_BUFFER_SIZE: usize = 128 * 1024;
+
 /// Writes a header and schema-checked records to an HDDM byte stream.
+///
+/// Compressed records are buffered in blocks. Call `flush` or `finish` to
+/// emit pending records and report any write errors.
 pub struct HddmStreamWriter<W: Write> {
     records: HddmRecordWriter<W>,
     schema: HddmModel,
     layout: ElementLayout,
-    accepted_models: HashSet<usize>,
+    accepted_models: Vec<usize>,
     appending: bool,
 }
 pub enum WriteMode {
@@ -252,7 +261,10 @@ impl HddmFileWriter {
             .open(path)?;
         lock_output_file(&file)?;
         file.set_len(0)?;
-        let mut writer = Self::create_output(BufWriter::new(file), prepared)?;
+        let mut writer = Self::create_output(
+            BufWriter::with_capacity(FILE_WRITE_BUFFER_SIZE, file),
+            prepared,
+        )?;
         writer.set_compression(compression)?;
         Ok(writer)
     }
@@ -301,7 +313,7 @@ impl HddmFileWriter {
             )));
         }
         Ok(Self::from_output(
-            BufWriter::new(file),
+            BufWriter::with_capacity(FILE_WRITE_BUFFER_SIZE, file),
             schema,
             layout,
             Some(status),
@@ -340,7 +352,7 @@ impl<W: Write> HddmStreamWriter<W> {
             records: HddmRecordWriter::new(raw, resume.unwrap_or_default()),
             schema,
             layout,
-            accepted_models: HashSet::new(),
+            accepted_models: Vec::new(),
             appending: resume.is_some(),
         }
     }
@@ -367,7 +379,7 @@ impl<W: Write> HddmStreamWriter<W> {
                     "record schema does not match the HDDM output header".into(),
                 ));
             }
-            self.accepted_models.insert(key);
+            self.accepted_models.push(key);
         }
         self.records.write_record(record, &self.layout)
     }

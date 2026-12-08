@@ -210,6 +210,37 @@ fn stream_skip_counts_records_across_mode_changes() -> HddmResult<()> {
 }
 
 #[test]
+fn compressed_writer_flushes_batches_and_finishes_on_drop() -> HddmResult<()> {
+    let events = generate_events();
+    for codec in [Compression::Zlib, Compression::Bzip2] {
+        let path = tempfile::NamedTempFile::new()?;
+        let mut output = HddmFile::create(path.path(), MODEL)?.with_compression(codec)?;
+        output.write_record(&events[0])?;
+        output.write_record(&events[1])?;
+        output.flush()?;
+        output.flush()?;
+
+        let mut input = HddmFile::open(path.path())?;
+        assert!(input.skip_record()?);
+        let first = input.record_position()?.unwrap();
+        assert!(input.skip_record()?);
+        let second = input.record_position()?.unwrap();
+        assert_eq!(first.block_start, second.block_start);
+        assert!(first.block_offset < second.block_offset);
+        assert!(!input.skip_record()?);
+
+        output.write_record(&events[0])?;
+        drop(output);
+        let mut input = HddmFile::open(path.path())?;
+        input.seek_to_record(second)?;
+        assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(&events[1]));
+        assert_eq!(input.read_record::<Hddm>()?.as_ref(), Some(&events[0]));
+        assert!(!input.skip_record()?);
+    }
+    Ok(())
+}
+
+#[test]
 fn record_positions_survive_eof_and_seeks_across_stream_modes() -> HddmResult<()> {
     let events = generate_events();
     let mut output = HddmStreamWriter::from_writer(Vec::new(), MODEL)?;
